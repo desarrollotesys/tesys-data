@@ -40,8 +40,13 @@ def _aplicar_palabra(tok: str, fixes: dict[str, str]) -> str:
 
 def reparar_texto(texto: str, fixes: dict[str, str]) -> str:
     out = re.sub(r"[\w?]+", lambda m: _aplicar_palabra(m.group(0), fixes), texto)
-    out = re.sub(r"\?([A-Za-z0-9]+)\?", r'"\1"', out)
-    out = re.sub(r"\b([Nn])\?(?=\s?[0-9])", r"\1º", out)
+    out = re.sub(r"([0-9])\?C\b", r"\1°C", out)                        # 90?C -> 90°C
+    out = out.replace('"pelletizaci"n?', 'pelletización')  # lo dejó roto una versión anterior de esta regla
+    out = re.sub(r"\?HDA \(Head Disk Assembly\)Ó", '"HDA (Head Disk Assembly)"', out)
+    out = re.sub(r"\?([A-Za-z][^?()\"]*?[A-Za-z0-9])\?", r'"\1"', out)  # ?fly-back? -> "fly-back"
+    out = re.sub(r"\b([Nn])\?(?=\s?[0-9A-Za-z])", r"\1º", out)       # N? 10 / N? C.1-03 -> Nº
+    out = re.sub(r"([0-9])Ó", r"\1º", out)                              # 90Ó, 1Ó y 3Ó -> 90º, 1º y 3º
+    out = re.sub(r"([0-9])\?(?=y\s)", r"\1º ", out)                    # 1?y 3 -> 1º y 3
     out = re.sub(r"\b(g|grs)/m\?", r"\1/m²", out)
     out = out.replace("CILINDRADA EN cm?", "CILINDRADA EN cm³")
     out = re.sub(r"([0-9]/[0-9]+)\?", r'\1"', out)
