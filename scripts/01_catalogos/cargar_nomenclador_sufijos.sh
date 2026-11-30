@@ -53,6 +53,9 @@ EOSQL
 echo "Procesando archivo..."
 iconv -f ISO-8859-1 -t UTF-8 "$ARCHIVO" | python3 -c "
 import sys
+sys.path.insert(0, '$SCRIPT_DIR')
+from reparar_texto import cargar_fixes, reparar_texto  # los '?' de AFIP se reparan solo con evidencia
+fixes = cargar_fixes()
 for line in sys.stdin:
     line = line.rstrip('\n')
     parts = line.split('@')
@@ -61,7 +64,7 @@ for line in sys.stdin:
     if not parts[0].isdigit() or not parts[1] or not parts[2]:
         continue
     def esc(s): return s.replace('\t', ' ').replace('\n', ' ')
-    print(f'{esc(parts[0])}\t{esc(parts[1])}\t{esc(parts[2])}\t{esc(parts[3])}\t{esc(parts[4].strip())}')
+    print(f'{esc(parts[0])}\t{esc(parts[1])}\t{esc(parts[2])}\t{esc(parts[3])}\t{esc(reparar_texto(parts[4].strip(), fixes))}')
 " > /tmp/sufijos_load.tsv
 
 FILAS=$(wc -l < /tmp/sufijos_load.tsv)
