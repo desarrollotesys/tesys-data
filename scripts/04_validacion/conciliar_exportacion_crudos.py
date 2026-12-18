@@ -24,6 +24,9 @@ Códigos de salida: 0 todo conciliado; 1 hay diferencias; 2 nada que conciliar (
 Con --estricto, --hasta es obligatorio (así se detecta también la falta del último mes esperado) y se exige carga
 promovida y cabeceras en cada mes desde --desde (202401 por defecto) hasta --hasta. Sin datos en todo el intervalo
 se devuelve 2.
+Instantánea común (M13): todas las consultas de una corrida leen la MISMA instantánea de la base. Una transacción
+REPEATABLE READ READ ONLY queda abierta durante toda la corrida, exporta su snapshot y cada consulta lo importa. Una
+publicación concurrente no puede mezclar generaciones; si la transacción exportadora se pierde, la corrida aborta.
 Solo lee. Uso:
     python3 conciliar_exportacion_crudos.py [--desde 202401] [--hasta 202611] [--raiz DIR] [--salida informe.csv] [--rapido] [--estricto]
 """
@@ -37,6 +40,7 @@ import re
 import subprocess
 import sys
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
@@ -166,12 +170,51 @@ PATRON_IMPORTE = re.compile(r"[+-]?[0-9]+(?:[.,][0-9]+)?")
 CONSERVA_PRIMERA = True
 
 
+_INSTANTANEA: str | None = None   # id del snapshot exportado mientras corre abrir_instantanea()
+PATRON_SNAPSHOT = re.compile(r"[0-9A-F]+-[0-9A-F]+-[0-9]+")
+
+
+def _comando_psql() -> list[str]:
+    return ["docker", "exec", "-i", CONTENEDOR, "psql", "-X", "-U", "postgres", "-d", BASE, "-qAt",
+            "-v", "ON_ERROR_STOP=1"]
+
+
 def psql(sql: str) -> list[list[str]]:
-    res = subprocess.run(
-        ["docker", "exec", "-i", CONTENEDOR, "psql", "-X", "-U", "postgres", "-d", BASE, "-qAt", "-v", "ON_ERROR_STOP=1"],
-        input="SET max_parallel_workers_per_gather = 0;\n" + sql, capture_output=True, text=True, check=True,
-    )
+    entrada = "SET max_parallel_workers_per_gather = 0;\n"
+    if _INSTANTANEA:
+        entrada += ("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                    f"SET TRANSACTION SNAPSHOT '{_INSTANTANEA}';\n{sql}\nCOMMIT;\n")
+    else:
+        entrada += sql
+    res = subprocess.run(_comando_psql(), input=entrada, capture_output=True, text=True, check=True)
     return list(csv.reader(res.stdout.splitlines()))
+
+
+@contextmanager
+def abrir_instantanea():
+    """M13: abre la transacción exportadora y deja su snapshot para todas las consultas de psql()."""
+    global _INSTANTANEA
+    proc = subprocess.Popen(_comando_psql(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        proc.stdin.write("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSELECT pg_export_snapshot();\n")
+        proc.stdin.flush()
+        sid = proc.stdout.readline().strip()
+        if not PATRON_SNAPSHOT.fullmatch(sid):
+            raise RuntimeError(f"no se pudo exportar la instantánea de la base: {sid!r}")
+        _INSTANTANEA = sid
+        print(f"instantánea común de la base: {sid}", file=sys.stderr)
+        yield sid
+    finally:
+        _INSTANTANEA = None
+        try:
+            proc.stdin.write("COMMIT;\n")
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 @dataclass
@@ -486,7 +529,11 @@ def main(argv: list[str] | None = None) -> int:
         excepciones = Excepciones(cargar_excepciones(args.excepciones), psql)
     except (OSError, ValueError) as exc:
         ap.error(f"excepciones de origen: {exc}")
+    with abrir_instantanea():
+        return _conciliar_rango(args, excepciones)
 
+
+def _conciliar_rango(args, excepciones: Excepciones) -> int:
     cargas = psql(f"""
         COPY (SELECT periodo, archivo, sha256, nombre_origen
               FROM ingest.carga_control

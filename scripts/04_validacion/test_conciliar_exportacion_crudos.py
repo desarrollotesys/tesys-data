@@ -11,6 +11,16 @@ import conciliar_exportacion_crudos as c
 MES = "202611"
 
 
+ABRIR_INSTANTANEA = c.abrir_instantanea
+
+
+@pytest.fixture(autouse=True)
+def _sin_instantanea_real(monkeypatch):
+    """Las pruebas de main() usan una base simulada: no se abre la transacción exportadora real."""
+    from contextlib import nullcontext
+    monkeypatch.setattr(c, "abrir_instantanea", lambda: nullcontext())
+
+
 @pytest.mark.parametrize("texto,valor", [("1234.56", "1234.56"), ("24000,00", "24000.00"), ("0.00", "0.00"),
                                          ("1560,750", "1560.750"), ("-5.10", "-5.10"), ("7", "7")])
 def test_importe_valido(texto, valor):
@@ -617,3 +627,78 @@ def test_huerfano_sin_evidencia_posterior_es_error_de_argumentos(tmp_path, monke
     with pytest.raises(SystemExit) as exc:
         _correr(tmp_path, capsys, "--excepciones", str(ruta), "--estricto")
     assert exc.value.code == 2 and "requiere corrección y subitem_esperado" in capsys.readouterr().err
+
+
+# --- M13: instantánea común ------------------------------------------------------------------------------------
+
+class _Proc:
+    def __init__(self, salida):
+        import io
+        self.stdin, self.stdout, self.esperado = io.StringIO(), io.StringIO(salida), False
+        self.stdin.close = lambda: None
+
+    def wait(self, timeout=None):
+        self.esperado = True
+
+    def kill(self):
+        pass
+
+
+def test_todas_las_consultas_importan_la_misma_instantanea(monkeypatch, capsys):
+    proc = _Proc("00000003-0000001B-1\n")
+    entradas = []
+
+    class _Res:
+        stdout = ""
+
+    monkeypatch.setattr(c.subprocess, "Popen", lambda *a, **kw: proc)
+    monkeypatch.setattr(c.subprocess, "run", lambda cmd, input, **kw: entradas.append(input) or _Res())
+    with ABRIR_INSTANTANEA() as sid:
+        c.psql("COPY (SELECT 1) TO STDOUT;")
+        c.psql("COPY (SELECT 2) TO STDOUT;")
+    c.psql("SELECT 3;")
+    assert sid == "00000003-0000001B-1"
+    for e in entradas[:2]:
+        assert "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;" in e
+        assert f"SET TRANSACTION SNAPSHOT '{sid}';" in e and e.rstrip().endswith("COMMIT;")
+    assert "SNAPSHOT" not in entradas[2]          # fuera de la corrida, sin instantánea
+    exportadora = proc.stdin.getvalue()
+    assert exportadora.startswith("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;")
+    assert "pg_export_snapshot()" in exportadora and exportadora.endswith("COMMIT;\n") and proc.esperado
+    assert c._INSTANTANEA is None
+
+
+@pytest.mark.parametrize("salida", ["", "ERROR:  algo\n", "00000003-0000001B-1; DROP\n"])
+def test_sin_instantanea_valida_no_se_concilia(monkeypatch, salida):
+    proc = _Proc(salida)
+    monkeypatch.setattr(c.subprocess, "Popen", lambda *a, **kw: proc)
+    with pytest.raises(RuntimeError, match="instantánea"):
+        with ABRIR_INSTANTANEA():
+            pass
+    assert c._INSTANTANEA is None and proc.esperado
+
+
+def test_main_concilia_dentro_de_la_instantanea(tmp_path, monkeypatch, capsys):
+    from contextlib import contextmanager
+
+    archivos = _crudos(tmp_path, [("D1", "0001", "100.00", "100.00")], [("D1", "0001", "0001", "100.00")])
+    _base(monkeypatch, archivos=archivos, despachos=["D1"], items=[("D1", "0001", "2026-11-05", "100.00")],
+          subitems=[("D1", "0001", "0001", "100.00")])
+    consultar, dentro = c.psql, []
+
+    @contextmanager
+    def instantanea():
+        c._INSTANTANEA = "1-1-1"
+        try:
+            yield "1-1-1"
+        finally:
+            c._INSTANTANEA = None
+
+    def psql(sql):
+        dentro.append(c._INSTANTANEA)
+        return consultar(sql)
+
+    monkeypatch.setattr(c, "abrir_instantanea", instantanea)
+    monkeypatch.setattr(c, "psql", psql)
+    rc, _ = _correr(tmp_path, capsys)
+    assert rc == 0 and dentro and set(dentro) == {"1-1-1"}
