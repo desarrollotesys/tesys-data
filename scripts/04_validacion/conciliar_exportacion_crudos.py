@@ -3,12 +3,15 @@
 
 Para cada carga promovida en ingest.carga_control (kind = exportacion) toma el archivo EXACTO que se cargó
 (nombre_origen) y verifica:
-  1. el archivo existe y su SHA256 coincide con el registrado al cargarlo (y hay una sola carga por mes y archivo);
+  1. el archivo existe y su SHA256 (los 64 caracteres) coincide con el registrado al cargarlo; si hay más de una
+     carga promovida del mismo mes y archivo, el linaje es ambiguo y el archivo no se concilia;
   2. totales por archivo: filas, despachos y FOB de zR1 (fob_monto, en la moneda de cada despacho: control
      técnico, no es USD) y filas y FOB USD de zR5, contra las filas con ese mes_archivo;
   3. ítem por ítem (despacho + ítem): FOB USD del zR5 contra la base. Las claves repetidas en el archivo se
      comprueban contra la regla del cargador (ítems de exportación: se conserva la PRIMERA ocurrencia). Las claves
-     que en la base aparecen con dos fechas se informan como ambiguas, sin contarlas como faltantes.
+     que en la base aparecen con dos fechas no se pueden conciliar y cuentan como DIFERENCIA.
+  4. subítem por subítem (zR9, despacho + ítem + subítem): FOB contra exportacion_subitems; y AVISO de los ítems
+     cuyos subítems no suman el FOB en divisa del ítem en el propio archivo de AFIP (diferencia de fuente).
 Los importes deben tener formato AFIP (dígitos con un separador decimal '.' o ','); vacíos, inválidos o columnas
 faltantes se informan con archivo, fila y campo (nunca se convierten en cero).
 Meses con otra fuente (INFOAR): se concilia el subconjunto zR (faltantes y FOB), pero no los sobrantes ni los
@@ -97,8 +100,10 @@ def _filas(ruta: Path):
 
 
 def leer(ruta: Path, tipo: str, detalle: bool) -> Lectura:
+    """zR1: FOB de cabecera (campo 11). zR5: FOB USD (campo 10) y FOB en divisa (campo 11) por ítem.
+    zR9: FOB del subítem (campo 6, en la divisa del despacho) y cantidad (campo 5)."""
     lec = Lectura()
-    col_fob = 10 if tipo == "zR1" else 9
+    col_fob = {"zR1": 10, "zR5": 9, "zR9": 5}[tipo]
     for n, f in _filas(ruta):
         lec.filas += 1
         lec.ids.add(f[0])
@@ -114,7 +119,14 @@ def leer(ruta: Path, tipo: str, detalle: bool) -> Lectura:
             continue
         lec.fob += fob
         if tipo == "zR5" and detalle:
-            lec.ocurrencias[(f[0], f[1])].append((n, fob))
+            try:
+                divisa = _importe(f[10]) if len(f) > 10 else None
+            except ValueError as e:
+                lec.problemas.append((n, "campo 11", str(e)))
+                divisa = None
+            lec.ocurrencias[(f[0], f[1])].append((n, fob, divisa))
+        elif tipo == "zR9" and detalle:
+            lec.ocurrencias[(f[0], f[1], f[2])].append((n, fob))
     return lec
 
 
@@ -135,6 +147,51 @@ def _periodo_de_carpeta(ruta: Path) -> str | None:
     return None
 
 
+def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar) -> None:
+    """zR9 contra exportacion_subitems (clave despacho + ítem + subítem; FOB y cantidad), y aviso de ítems cuyos
+    subítems no suman el FOB en divisa del ítem en el propio archivo de AFIP (diferencia de fuente, no de carga)."""
+    filas_base: dict[tuple, list] = defaultdict(list)
+    for despacho, item, sub, fob, cant in psql(
+            "COPY (SELECT despacho_id, item_id, subitem_id, fob_dolar_subitem, cantidad_unidades_subitem "
+            f"FROM exportacion_subitems WHERE mes_archivo = '{mes}') TO STDOUT WITH (FORMAT csv);"):
+        filas_base[(despacho, item, sub)].append(Decimal(fob) if fob else None)
+    ambiguas = {k for k, v in filas_base.items() if len(v) > 1}
+    huerfanos = [k for k in subitems if (k[0], k[1]) not in items]   # sin ítem en zR5: el cargador los rechaza (FK)
+    faltan = [k for k in subitems if k not in filas_base and (k[0], k[1]) in items]
+    distintos = [k for k, oc in subitems.items()
+                 if k in filas_base and k not in ambiguas and filas_base[k][0] is not None
+                 and abs(oc[0 if CONSERVA_PRIMERA else -1][1] - filas_base[k][0]) >= CENTAVO]
+    anotar(mes, "subítems faltantes en base", len(faltan), 0, " ".join("/".join(k) for k in faltan[:5]))
+    anotar(mes, "subítems con FOB distinto", len(distintos), 0, " ".join("/".join(k) for k in distintos[:5]))
+    anotar(mes, "subítems sin conciliar (dos fechas en base)", len(ambiguas), 0)
+    if huerfanos:
+        anotar(mes, "subítems sin ítem en zR5", detalle=f"{len(huerfanos)} (rechazados por FK al cargar)", estado="AVISO")
+    if mixto:
+        anotar(mes, "subítems sobrantes en base", detalle="fuente mixta", estado="NO_APLICA")
+    else:
+        sobran = [k for k in filas_base if k not in subitems]
+        anotar(mes, "subítems sobrantes en base", len(sobran), 0, " ".join("/".join(k) for k in sobran[:5]))
+    # Suma de subítems contra el FOB en divisa del ítem (zR5 campo 11), con medio centavo de tolerancia por subítem.
+    # Misma regla que la descarga: el subítem '0000' no reparte (la descarga usa el FOB del ítem), así que se excluye.
+    suma = defaultdict(lambda: [Decimal(0), 0])
+    for (d, i, sub), oc in subitems.items():
+        if sub == "0000":
+            continue
+        suma[(d, i)][0] += oc[0 if CONSERVA_PRIMERA else -1][1]
+        suma[(d, i)][1] += 1
+    no_suman = []
+    for clave, (total, n) in suma.items():
+        oc = items.get(clave)
+        divisa = oc[0 if CONSERVA_PRIMERA else -1][2] if oc else None
+        if divisa is not None and abs(total - divisa) > Decimal("0.005") * n:
+            no_suman.append((clave, divisa, total))
+    if no_suman:
+        ejemplos = " ".join(f"{'/'.join(k)}:{dv}≠{t}" for k, dv, t in sorted(no_suman, key=lambda x: -abs(x[1] - x[2]))[:5])
+        anotar(mes, "subítems que no suman el ítem (AFIP)",
+               detalle=f"{len(no_suman)} ítems, diferencia neta {sum(t - dv for _, dv, t in no_suman)}: {ejemplos}",
+               estado="AVISO")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--desde", default="202401")
@@ -143,6 +200,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--salida")
     ap.add_argument("--rapido", action="store_true", help="sin conciliación ítem por ítem")
     args = ap.parse_args(argv)
+    for valor in (args.desde, args.hasta):
+        if not re.fullmatch(r"20[0-9]{2}(0[1-9]|1[0-2])", valor):
+            ap.error(f"período inválido {valor!r}: se espera AAAAMM")
+    if args.desde > args.hasta:
+        ap.error("--desde es posterior a --hasta")
 
     cargas = psql(f"""
         COPY (SELECT periodo, split_part(archivo, '.', 1), split_part(archivo, '.', 2), sha256, nombre_origen
@@ -171,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     archivos: dict[tuple, list] = defaultdict(list)
     for periodo, tipo, fuente, sha, origen in cargas:
         fuentes[periodo].add(fuente)
-        if fuente == "mes" and tipo in ("zR1", "zR5"):
+        if fuente == "mes" and tipo in ("zR1", "zR5", "zR9"):
             archivos[(periodo, tipo)].append((sha, origen))
     for (periodo, tipo), lista in archivos.items():
         if len(lista) > 1:
@@ -184,19 +246,27 @@ def main(argv: list[str] | None = None) -> int:
             anotar(mes, "fuente", detalle=f"también cargado desde {', '.join(otras)}", estado="AVISO")
         b = base_tot.get(mes)
         lect = {}
-        for tipo in ("zR1", "zR5"):
+        for tipo in ("zR1", "zR5", "zR9"):
             if not archivos.get((mes, tipo)):
                 anotar(mes, f"{tipo} archivo", detalle="sin carga desde zR",
                        estado="NO_APLICA" if otras else "DIFERENCIA")
                 continue
-            sha_reg, origen = archivos[(mes, tipo)][-1]
+            if len(archivos[(mes, tipo)]) > 1:
+                anotar(mes, f"{tipo} archivo", detalle="más de una carga promovida: linaje ambiguo, no se concilia",
+                       estado="DIFERENCIA")
+                continue
+            sha_reg, origen = archivos[(mes, tipo)][0]
             ruta = args.raiz / origen
             usados.add(ruta.parent.resolve())
             if not ruta.exists():
                 anotar(mes, f"{tipo} archivo", detalle=f"no existe {ruta}", estado="DIFERENCIA")
                 continue
-            anotar(mes, f"{tipo} sha256", sha256(ruta)[:16], sha_reg[:16])
-            lect[tipo] = leer(ruta, tipo, detalle=not args.rapido)
+            # Se comparan los 64 caracteres; solo la presentación se acorta.
+            calculado = sha256(ruta)
+            anotar(mes, f"{tipo} sha256", calculado, sha_reg,
+                   "" if calculado == sha_reg else f"registrado {sha_reg} calculado {calculado}")
+            # zR5 y zR9 se deduplican siempre (también en --rapido) para comparar la misma población que la base.
+            lect[tipo] = leer(ruta, tipo, detalle=tipo in ("zR5", "zR9"))
             for fila, campo, motivo in lect[tipo].problemas[:20]:
                 anotar(mes, f"{tipo} valor", detalle=f"{origen} fila {fila} {campo}: {motivo}", estado="DIFERENCIA")
             if len(lect[tipo].problemas) > 20:
@@ -206,19 +276,19 @@ def main(argv: list[str] | None = None) -> int:
             meses = ", ".join(f"{k}:{v}" for k, v in sorted(lect["zR1"].meses_fecha.items()))
             print(f"{mes}  fechas en zR1 → {meses}")
 
+        if b is None and lect:
+            anotar(mes, "mes ausente en base", detalle="hay archivos cargados pero ninguna fila con ese mes_archivo",
+                   estado="DIFERENCIA")
         if b and not otras:
             if "zR1" in lect:
                 anotar(mes, "zR1 filas", lect["zR1"].filas, int(b[0]))
                 anotar(mes, "zR1 despachos", len(lect["zR1"].ids), int(b[1]))
                 anotar(mes, "zR1 fob_monto (moneda de origen)", lect["zR1"].fob, Decimal(b[2]))
             if "zR5" in lect:
-                oc = lect["zR5"].ocurrencias
-                if oc:  # lo que el cargador debía guardar: una fila por clave, la ocurrencia que conserva
-                    filas_esp = len(oc)
-                    fob_esp = sum(v[0 if CONSERVA_PRIMERA else -1][1] for v in oc.values())
-                    nota = "una fila por clave (regla del cargador)" if filas_esp != lect["zR5"].filas else ""
-                else:   # --rapido: totales crudos
-                    filas_esp, fob_esp, nota = lect["zR5"].filas, lect["zR5"].fob, "totales crudos (--rapido)"
+                oc = lect["zR5"].ocurrencias  # lo que el cargador debía guardar: una fila por clave
+                filas_esp = len(oc)
+                fob_esp = sum(v[0 if CONSERVA_PRIMERA else -1][1] for v in oc.values())
+                nota = "una fila por clave (regla del cargador)" if filas_esp != lect["zR5"].filas else ""
                 anotar(mes, "zR5 filas", filas_esp, int(b[3]), nota)
                 anotar(mes, "zR5 fob USD", fob_esp, Decimal(b[4]), nota)
         elif otras:
@@ -232,6 +302,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"WHERE mes_archivo = '{mes}') TO STDOUT WITH (FORMAT csv);"):
                 filas_base[(despacho, item)].append((fecha, Decimal(importe) if importe else None))
             ambiguas = {k for k, v in filas_base.items() if len(v) > 1}
+            if ambiguas:
+                anotar(mes, "claves sin conciliar (dos fechas en base)", len(ambiguas), 0,
+                       " ".join("/".join(k) for k in sorted(ambiguas)[:5]))
             nulos = [k for k, v in filas_base.items() if any(x[1] is None for x in v)]
             base_items = {k: v[0][1] for k, v in filas_base.items() if len(v) == 1}
 
@@ -249,8 +322,6 @@ def main(argv: list[str] | None = None) -> int:
             anotar(mes, "repetidos que no siguen la regla del cargador", len(regla), 0,
                    " ".join("/".join(k) for k in regla[:5]))
             anotar(mes, "ítems con FOB nulo en base", len(nulos), 0, " ".join("/".join(k) for k in nulos[:5]))
-            if ambiguas:
-                anotar(mes, "claves con dos fechas en base (ambiguas)", detalle=f"{len(ambiguas)} claves", estado="AVISO")
             if otras:
                 anotar(mes, "ítems sobrantes en base", detalle="fuente mixta: la otra fuente aporta ítems",
                        estado="NO_APLICA")
@@ -264,6 +335,9 @@ def main(argv: list[str] | None = None) -> int:
                        detalle=f"{len(repetidas)} claves ({iguales} con FOB idéntico, {len(repetidas) - iguales} distinto); "
                                f"regla del cargador: se conserva la {'primera' if CONSERVA_PRIMERA else 'última'}",
                        estado="AVISO")
+
+        if "zR9" in lect and "zR5" in lect and not args.rapido:
+            _conciliar_subitems(mes, lect["zR5"].ocurrencias, lect["zR9"].ocurrencias, bool(otras), anotar)
 
     candidatas = {p.parent.resolve() for p in args.raiz.glob("*/*/raw/exportacion/**/zR1.txt")
                   if (per := _periodo_de_carpeta(p)) and args.desde <= per <= args.hasta}
