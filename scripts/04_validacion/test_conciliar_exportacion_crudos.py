@@ -467,16 +467,20 @@ def test_excepcion_que_no_coincide_en_todo_no_aplica(tmp_path, monkeypatch, caps
     assert rc == 1 and "exceptuado" not in out
 
 
-CORRECCION = {"corregido_en": "202612", "despacho_id": D_EXC, "fecha_oficializacion": "2026-11-05"}
+CORRECCION = {"corregido_en": "202612", "despacho_id": D_EXC, "fecha_oficializacion": "2026-11-05",
+              "fob_esperado": "1.00", "divisa_esperada": "PES"}
+VIGENTE = ["202612", "2026-11-05", "1.00", "PES"]
 
 
-@pytest.mark.parametrize("vigente,rc", [([["202612", "2026-11-05", "1.00"]], 0),   # la corrección es la vigente
-                                        ([["202611", "2026-11-05", "1.00"]], 1),   # vigente es el archivo roto
-                                        ([["202612", "2026-11-05", ""]], 1),       # la corrección no tiene FOB
-                                        ([], 1)])                                  # sin versión vigente
+@pytest.mark.parametrize("vigente,rc", [
+    ([VIGENTE], 0), ([["202611", *VIGENTE[1:]]], 1), ([], 1), ([VIGENTE, VIGENTE], 1),
+    ([["202612", "2026-11-06", "1.00", "PES"]], 1),
+    ([VIGENTE[:3] + ["DOL"]], 1), ([VIGENTE[:3] + [""]], 1),
+    *[([VIGENTE[:2] + [fob, "PES"]], 1) for fob in ("", "0.00", "0.99", "1.01", "999.99")],
+])
 def test_excepcion_con_correccion_verifica_la_version_vigente(tmp_path, monkeypatch, capsys, vigente, rc):
     sha = _defecto_zr1(tmp_path, monkeypatch, vigente=vigente)
-    codigo, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion(tmp_path, sha, **CORRECCION)))
+    codigo, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion(tmp_path, sha, **CORRECCION)), "--estricto")
     assert codigo == rc, out
     if rc:
         assert "la versión vigente no es la corrección declarada" in out
@@ -489,6 +493,11 @@ def test_excepcion_sin_uso_es_aviso(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("cambio", [{"justificacion": None}, {"extra": 1}, {"sha256": "ABC"}, {"linea": "1"},
+                                    {"aprobado": False}, {"aprobado": ""}, {"aprobado": "2026-02-30"},
+                                    {"aprobado": "20261218"}, {"id": 3}, {"id": " "}, {"linea": True},
+                                    {**CORRECCION, "fecha_oficializacion": "2026-04-31"},
+                                    {**CORRECCION, "fob_esperado": 1.0}, {**CORRECCION, "fob_esperado": "1.001"},
+                                    {**CORRECCION, "divisa_esperada": "pes"}, {**CORRECCION, "divisa_esperada": None},
                                     {"justificacion": "  "}, {"corregido_en": "202612"},
                                     {**CORRECCION, "corregido_en": "202611"},
                                     {**CORRECCION, "despacho_id": "26001EC01000002B"}])
@@ -508,4 +517,89 @@ def test_ids_repetidos_son_error(tmp_path):
 
 def test_excepciones_del_repositorio_son_validas():
     ids = [e["id"] for e in c.cargar_excepciones(c.EXCEPCIONES_DEFECTO)]
-    assert ids == ["EXC-202402-INFOAR-CABECERA-10331", "EXC-202505-ZR1-70330"]
+    assert ids == ["EXC-202402-INFOAR-CABECERA-10331", "EXC-202505-ZR1-70330", "EXC-202505-ZR9-112868"]
+
+
+@pytest.mark.parametrize("invertir", [False, True])
+def test_defecto_duplicado_con_otro_id_y_distinta_correccion(tmp_path, invertir):
+    ruta = _excepcion(tmp_path, "c" * 64)
+    original = json.loads(ruta.read_text())[0]
+    reglas = [original, {**original, **CORRECCION, "id": "OTRA"}]
+    ruta.write_text(json.dumps(reglas[::-1] if invertir else reglas))
+    with pytest.raises(ValueError, match="defecto duplicado"):
+        c.cargar_excepciones(ruta)
+
+
+FILA_HUERFANA = f'"{D_EXC}"|b0002"|"0000"|"AA(SEDAL)-"|0.00|0.00'
+MOTIVO_HUERFANA = "subítem sin ítem en zR5: ítem 'b0002\"'"
+SUBITEM = ["0002", "0000", "AA(SEDAL)-"]
+
+
+def _huerfano_zr9(tmp_path, monkeypatch, vigente=(VIGENTE,), detalle=(("AA(SEDAL)-",),)):
+    """zR9 con un subítem cuyo ítem tiene un byte corrupto (fila 2): el cargador lo rechazó por FK."""
+    archivos = _crudos(tmp_path, [(D_EXC, "0001", "1.00", "1.00")], [(D_EXC, "0001", "0001", "1.00")])
+    zr9 = tmp_path / archivos["zR9"][1]
+    zr9.write_bytes(zr9.read_bytes() + FILA_HUERFANA.encode("latin-1") + b"\r\n")
+    archivos["zR9"] = (hashlib.sha256(zr9.read_bytes()).hexdigest(), archivos["zR9"][1])
+    _base(monkeypatch, archivos=archivos, despachos=[D_EXC], items=[(D_EXC, "0001", "2026-11-05", "1.00")],
+          subitems=[(D_EXC, "0001", "0001", "1.00")])
+    original = c.psql
+
+    def psql(sql):
+        if "s.detalle_completo" in sql:
+            return [list(f) for f in detalle]
+        if "d.fob_monto" in sql:
+            return [list(f) for f in vigente]
+        return original(sql)
+    monkeypatch.setattr(c, "psql", psql)
+    return archivos["zR9"][0]
+
+
+def _excepcion_huerfana(tmp_path, sha, **cambios):
+    return _excepcion(tmp_path, sha, **{"tipo": "zR9", "linea": 2, "campo": "item", "motivo": MOTIVO_HUERFANA,
+                                         "crudo": FILA_HUERFANA, **CORRECCION, "subitem_esperado": SUBITEM, **cambios})
+
+
+def test_subitem_huerfano_sin_excepcion_es_diferencia(tmp_path, monkeypatch, capsys):
+    _huerfano_zr9(tmp_path, monkeypatch)
+    vacia = tmp_path / "vacia.json"
+    vacia.write_text("[]")
+    rc, out = _correr(tmp_path, capsys, "--excepciones", str(vacia))
+    assert rc == 1 and "subítems sin ítem en zR5" in out and "fila 2" in out
+
+
+def test_subitem_huerfano_con_excepcion_y_correccion_vigente(tmp_path, monkeypatch, capsys):
+    sha = _huerfano_zr9(tmp_path, monkeypatch)
+    rc, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion_huerfana(tmp_path, sha)), "--estricto")
+    assert rc == 0, out
+    assert "defecto de origen exceptuado EXC-PRUEBA" in out
+
+
+@pytest.mark.parametrize("cambio", [{"linea": 1}, {"crudo": FILA_HUERFANA.replace("b0002", "c0002")},
+                                    {"sha256": "a" * 64}, {"motivo": "otro"}, {"campo": "subitem"},
+                                    {"tipo": "zR5"}])
+def test_subitem_huerfano_excepcion_inexacta_no_aplica(tmp_path, monkeypatch, capsys, cambio):
+    sha = _huerfano_zr9(tmp_path, monkeypatch)
+    rc, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion_huerfana(tmp_path, sha, **cambio)))
+    assert rc == 1 and "subítems sin ítem en zR5" in out
+
+
+@pytest.mark.parametrize("detalle", [(), (("AA(OTRO)-",),), (("AA(SEDAL)-",), ("AA(SEDAL)-",))])
+def test_subitem_huerfano_exige_el_subitem_en_la_vigente(tmp_path, monkeypatch, capsys, detalle):
+    sha = _huerfano_zr9(tmp_path, monkeypatch, detalle=detalle)
+    rc, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion_huerfana(tmp_path, sha)))
+    assert rc == 1 and "no trae el subítem 0002/0000" in out
+
+
+@pytest.mark.parametrize("valor", [["0002", "0000"], ["2", "0000", "x"], ["0002", "0000", " "], "0002/0000/x",
+                                   ["0002", "0000", 1]])
+def test_subitem_esperado_invalido_es_error(tmp_path, valor):
+    ruta = _excepcion_huerfana(tmp_path, "c" * 64, subitem_esperado=valor)
+    with pytest.raises(ValueError, match="subitem_esperado"):
+        c.cargar_excepciones(ruta)
+
+
+def test_subitem_esperado_sin_correccion_es_error(tmp_path):
+    ruta = _excepcion(tmp_path, "c" * 64, subitem_esperado=SUBITEM)
+    with pytest.raises(ValueError):
+        c.cargar_excepciones(ruta)

@@ -38,6 +38,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -45,36 +46,64 @@ RAIZ_DEFECTO = Path.home() / "Code" / "Tesys" / "tesys-data" / "data" / "mensual
 EXCEPCIONES_DEFECTO = Path(__file__).with_name("excepciones_origen.json")
 CAMPOS_EXCEPCION = {"id", "periodo", "tipo", "fuente", "sha256", "linea", "campo", "motivo", "crudo",
                     "justificacion", "aprobado"}
-CAMPOS_CORRECCION = {"corregido_en", "despacho_id", "fecha_oficializacion"}
+CAMPOS_CORRECCION = {"corregido_en", "despacho_id", "fecha_oficializacion", "fob_esperado", "divisa_esperada"}
+# Opcional, solo junto con una corrección: el subítem que la versión vigente tiene que traer (ítem, subítem, detalle).
+CAMPO_SUBITEM = "subitem_esperado"
+CLAVE_DEFECTO = ("periodo", "tipo", "fuente", "sha256", "linea", "campo", "motivo", "crudo")
+
+
+def _clave_defecto(e):
+    return tuple(e[k] for k in CLAVE_DEFECTO)
 
 
 def cargar_excepciones(ruta: Path) -> list[dict]:
     """A34: defectos de origen aprobados uno por uno. Cada excepción vale solo para un registro exacto: período, tipo,
     fuente, SHA256 del archivo (o la huella combinada INFOAR), línea, campo, motivo y texto crudo completo. Si además
-    declara `corregido_en`, la versión vigente del despacho tiene que venir de ese archivo posterior con FOB."""
+    declara `corregido_en`, la versión vigente del despacho tiene que venir de ese archivo posterior con el FOB y la divisa declarados."""
     lista = json.loads(ruta.read_text(encoding="utf-8"))
     if not isinstance(lista, list):
         raise ValueError(f"{ruta.name}: se espera una lista")
-    ids = set()
+    ids, defectos = set(), set()
     for e in lista:
         if not isinstance(e, dict):
             raise ValueError(f"{ruta.name}: excepción que no es un objeto")
-        faltan, sobran = CAMPOS_EXCEPCION - e.keys(), e.keys() - CAMPOS_EXCEPCION - CAMPOS_CORRECCION
+        faltan, sobran = CAMPOS_EXCEPCION - e.keys(), e.keys() - CAMPOS_EXCEPCION - CAMPOS_CORRECCION - {CAMPO_SUBITEM}
         correccion = CAMPOS_CORRECCION & e.keys()
-        if faltan or sobran or correccion not in (set(), CAMPOS_CORRECCION):
+        if faltan or sobran or correccion not in (set(), CAMPOS_CORRECCION) or (CAMPO_SUBITEM in e and not correccion):
             raise ValueError(f"{ruta.name} {e.get('id')}: campos faltantes {sorted(faltan)}, sobrantes {sorted(sobran)} "
                              f"o corrección incompleta {sorted(correccion)}")
+        if any(not isinstance(v, str) for k, v in e.items() if k not in ("linea", CAMPO_SUBITEM)) or not e["id"].strip():
+            raise ValueError(f"{ruta.name}: se requiere id no vacío y texto salvo en linea")
+        sub = e.get(CAMPO_SUBITEM)
+        if CAMPO_SUBITEM in e and not (isinstance(sub, list) and len(sub) == 3 and all(isinstance(x, str) for x in sub)
+                                       and re.fullmatch(r"[0-9]{4}", sub[0]) and re.fullmatch(r"[0-9]{4}", sub[1])
+                                       and sub[2].strip()):
+            raise ValueError(f"{ruta.name} {e['id']}: {CAMPO_SUBITEM} debe ser [ítem, subítem, detalle]")
+        for campo in ("aprobado", "fecha_oficializacion"):
+            if campo in e:
+                try:
+                    fecha = date.fromisoformat(e[campo])
+                except ValueError as exc:
+                    raise ValueError(f"{ruta.name} {e['id']}: fecha inválida en {campo}") from exc
+                if fecha.isoformat() != e[campo]:
+                    raise ValueError(f"{ruta.name} {e['id']}: {campo} debe tener formato AAAA-MM-DD")
         if e["id"] in ids:
             raise ValueError(f"{ruta.name}: id repetido {e['id']}")
         ids.add(e["id"])
         if not (re.fullmatch(r"20[0-9]{2}(0[1-9]|1[0-2])", e["periodo"]) and e["tipo"] in ("zR1", "zR5", "zR8", "zR9")
                 and e["fuente"] in ("mes", "infoar") and re.fullmatch(r"[0-9a-f]{64}", e["sha256"])
-                and isinstance(e["linea"], int) and e["linea"] > 0 and e["crudo"] and e["justificacion"].strip()):
+                and type(e["linea"]) is int and e["linea"] > 0 and e["crudo"] and e["justificacion"].strip()):
             raise ValueError(f"{ruta.name} {e['id']}: valores inválidos")
         if correccion and not (re.fullmatch(r"[0-9A-Z]{16}", e["despacho_id"]) and e["despacho_id"] in e["crudo"]
                                and re.fullmatch(r"20[0-9]{2}(0[1-9]|1[0-2])", e["corregido_en"])
-                               and e["corregido_en"] > e["periodo"] and _fecha_iso(e["fecha_oficializacion"])):
+                               and e["corregido_en"] > e["periodo"] and
+                               re.fullmatch(r"[0-9]+[.][0-9]{2}", e["fob_esperado"])
+                               and re.fullmatch(r"[A-Z]{3}", e["divisa_esperada"])):
             raise ValueError(f"{ruta.name} {e['id']}: corrección inválida")
+        clave = _clave_defecto(e)
+        if clave in defectos:
+            raise ValueError(f"{ruta.name} {e['id']}: defecto duplicado")
+        defectos.add(clave)
     return lista
 
 
@@ -86,16 +115,29 @@ class Excepciones:
         """(id, "") si el registro coincide exactamente con una excepción vigente; (None, motivo) si no."""
         clave = (periodo, tipo, fuente, sha, linea, campo, motivo, crudo)
         for e in self.lista:
-            if clave != (e["periodo"], e["tipo"], e["fuente"], e["sha256"], e["linea"], e["campo"], e["motivo"],
-                         e["crudo"]):
+            if clave != _clave_defecto(e):
                 continue
             if "corregido_en" in e:
                 vigente = self.consultar(
-                    "COPY (SELECT v.mes_archivo, v.fecha_oficializacion, d.fob_monto FROM exportacion_version_vigente v "
+                    "COPY (SELECT v.mes_archivo, v.fecha_oficializacion, d.fob_monto, d.fob_divisa "
+                    "FROM exportacion_version_vigente v "
                     "LEFT JOIN exportacion_despachos d USING (despacho_id, fecha_oficializacion, mes_archivo) "
                     f"WHERE v.despacho_id = '{e['despacho_id']}') TO STDOUT WITH (FORMAT csv);")
-                if [f[:2] for f in vigente] != [[e["corregido_en"], e["fecha_oficializacion"]]] or not vigente[0][2]:
+                if (len(vigente) != 1 or len(vigente[0]) != 4
+                        or vigente[0][:2] != [e["corregido_en"], e["fecha_oficializacion"]]
+                        or not vigente[0][2] or Decimal(vigente[0][2]) != Decimal(e["fob_esperado"])
+                        or vigente[0][3] != e["divisa_esperada"]):
                     return None, f"{e['id']}: la versión vigente no es la corrección declarada ({vigente})"
+                if CAMPO_SUBITEM in e:
+                    item, sub, detalle = e[CAMPO_SUBITEM]
+                    filas = self.consultar(
+                        "COPY (SELECT s.detalle_completo FROM exportacion_subitems s JOIN exportacion_version_vigente v "
+                        "USING (despacho_id, fecha_oficializacion, mes_archivo) "
+                        f"WHERE s.despacho_id = '{e['despacho_id']}' AND s.item_id = '{item}' AND s.subitem_id = '{sub}') "
+                        "TO STDOUT WITH (FORMAT csv);")
+                    if filas != [[detalle]]:
+                        return None, (f"{e['id']}: la versión vigente no trae el subítem {item}/{sub} con el detalle "
+                                      f"declarado ({filas})")
             self.usadas.add(e["id"])
             return e["id"], ""
         return None, ""
@@ -242,7 +284,8 @@ def _periodo_de_carpeta(ruta: Path) -> str | None:
     return None
 
 
-def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar, divisas=None, fechas=None) -> None:
+def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar, divisas=None, fechas=None,
+                        exceptuar=None, ruta=None, sha=None) -> None:
     """zR9 contra exportacion_subitems (clave despacho + ítem + subítem; FOB y cantidad; un NULL en la base es un
     error, no se salta), y aviso de ítems cuyos subítems no suman el FOB en divisa del ítem en el propio archivo de
     AFIP (diferencia de fuente, no de carga), agrupado por moneda y por si afecta a la versión vigente."""
@@ -268,8 +311,21 @@ def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar, divisas=None,
         anotar(mes, f"subítems con {nombre} nulo o distinto", len(errores), 0,
                " ".join("/".join(k) for k in errores[:5]))
     anotar(mes, "subítems sin conciliar (dos fechas en base)", len(ambiguas), 0)
-    if huerfanos:
-        anotar(mes, "subítems sin ítem en zR5", detalle=f"{len(huerfanos)} (rechazados por FK al cargar)", estado="AVISO")
+    # A34: un subítem sin ítem es una fila que el cargador rechazó por FK. Bloquea salvo excepción exacta por línea.
+    lineas = sorted((n, k) for k in huerfanos for n, *_ in subitems[k])
+    crudos = _lineas_fisicas(ruta, {n for n, _ in lineas}) if lineas and ruta else {}
+    restantes = []
+    for n, k in lineas:
+        motivo = f"subítem sin ítem en zR5: ítem {k[1]!r}"
+        exc_id, nota = exceptuar(mes, "zR9", "mes", sha, n, "item", motivo, crudos.get(n)) if exceptuar else (None, "")
+        if exc_id:
+            anotar(mes, "subítem sin ítem en zR5", detalle=f"fila {n} {'/'.join(k)}; defecto de origen exceptuado "
+                   f"{exc_id}", estado="AVISO")
+        else:
+            restantes.append(f"fila {n} {'/'.join(k)}" + (f" ({nota})" if nota else ""))
+    if restantes:
+        anotar(mes, "subítems sin ítem en zR5", len(restantes), 0,
+               "rechazados por FK al cargar: " + "; ".join(restantes[:5]), estado="DIFERENCIA")
     if mixto:
         anotar(mes, "subítems sobrantes en base", detalle="fuente mixta", estado="NO_APLICA")
     else:
@@ -478,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
         if otras:
             anotar(mes, "fuente", detalle=f"también cargado desde {', '.join(otras)}", estado="AVISO")
         b = base_tot.get(mes)
-        lect = {}
+        lect, huellas = {}, {}
         for tipo in ("zR1", "zR5", "zR9"):
             if not archivos.get((mes, tipo)):
                 anotar(mes, f"{tipo} archivo", detalle="sin carga desde zR",
@@ -496,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             # Se comparan los 64 caracteres; solo la presentación se acorta.
             calculado = sha256(ruta)
+            huellas[tipo] = (ruta, calculado)
             anotar(mes, f"{tipo} sha256", calculado, sha_reg,
                    "" if calculado == sha_reg else f"registrado {sha_reg} calculado {calculado}")
             # zR5 y zR9 se deduplican siempre (también en --rapido) para comparar la misma población que la base.
@@ -593,7 +650,8 @@ def main(argv: list[str] | None = None) -> int:
         if "zR9" in lect and "zR5" in lect and not args.rapido:
             _conciliar_subitems(mes, lect["zR5"].ocurrencias, lect["zR9"].ocurrencias, bool(otras), anotar,
                                 divisas=lect["zR1"].divisas if "zR1" in lect else None,
-                                fechas=lect["zR1"].fechas if "zR1" in lect else None)
+                                fechas=lect["zR1"].fechas if "zR1" in lect else None,
+                                exceptuar=excepciones.buscar, ruta=huellas["zR9"][0], sha=huellas["zR9"][1])
         elif args.rapido and lect:
             anotar(mes, "ítems y subítems contra la base", detalle="modo rápido: sin comparación por clave",
                    estado="NO_EVALUADO")

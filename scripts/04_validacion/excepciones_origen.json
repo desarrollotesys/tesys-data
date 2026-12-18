@@ -9,7 +9,7 @@
     "campo": "",
     "motivo": "campo obligatorio vacío: despacho_id",
     "crudo": "\"||0000-00-00||20|253|0|27354054502.000000|VEN|0.000000|000|0.000000|0000-00-00|P|1.000000|0.000000|\\N|\\N|\\N|\\N|\\N|\\N||\\N||\\N|0.000000|0.000000|0.000000|0.000000",
-    "justificacion": "Registro roto del archivo AFIP: sin despacho ni fecha, columnas corridas (el CUIT de un despachante aparece en el campo FOB). Ningún ARTICULO ni VENTAJAS del mes queda sin cabecera, así que no tiene ítems ni FOB. No aparece en ningún otro archivo; identificarlo entre 6.081 candidatos sería inventarlo.",
+    "justificacion": "Registro roto sin despacho ni fecha válida y con columnas desplazadas. No quedaron filas de ARTICULO ni VENTAJAS sin cabecera en los datos procesados. No se puede atribuir al registro roto un despacho ni un FOB verificable.",
     "aprobado": "2026-12-18"
   },
   {
@@ -25,7 +25,32 @@
     "justificacion": "FOB corrupto en el archivo AFIP de mayo 2025 (una 'u' en lugar de un '5'). El archivo de junio 2025 trae el mismo despacho, fecha y estado con FOB 20329495.56, y esa es la versión vigente.",
     "aprobado": "2026-12-18",
     "corregido_en": "202506",
+    "fob_esperado": "20329495.56",
+    "divisa_esperada": "PES",
     "despacho_id": "25037ER02000953G",
     "fecha_oficializacion": "2025-05-05"
+  },
+  {
+    "id": "EXC-202505-ZR9-112868",
+    "periodo": "202505",
+    "tipo": "zR9",
+    "fuente": "mes",
+    "sha256": "5f09a9b8d770b00c5858b6c486d91b18113a14163645bdae051c846f421789bc",
+    "linea": 112868,
+    "campo": "item",
+    "motivo": "subítem sin ítem en zR5: ítem 'b0002\"'",
+    "crudo": "\"25001EC01028118H\"|b0002\"|\"0000\"|\"AA(SEDAL)-AB(64824346)-\"|0.00|0.00",
+    "justificacion": "Clave de ítem corrupta en el archivo AFIP de mayo 2025: una 'b' en lugar de la comilla inicial (byte 20). El cargador rechazó el subítem por FK. El zR9 de junio 2025 trae la misma fila con \"0002\" y esa es la versión vigente; el ítem 0002 y su FOB están en ambos meses.",
+    "aprobado": "2026-12-18",
+    "corregido_en": "202506",
+    "fob_esperado": "222497.44",
+    "divisa_esperada": "DOL",
+    "despacho_id": "25001EC01028118H",
+    "fecha_oficializacion": "2025-05-08",
+    "subitem_esperado": [
+      "0002",
+      "0000",
+      "AA(SEDAL)-AB(64824346)-"
+    ]
   }
 ]
