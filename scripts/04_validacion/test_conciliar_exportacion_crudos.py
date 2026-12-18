@@ -1,5 +1,6 @@
 """Pruebas del conciliador de exportación. No usan la base: `psql` se reemplaza por una base simulada."""
 import hashlib
+import json
 from decimal import Decimal
 from pathlib import Path
 
@@ -402,3 +403,109 @@ def test_inicio_fisico_despues_de_campo_multilinea(tmp_path, monkeypatch, capsys
     _base_lista(tmp_path, monkeypatch, cabecera + '26001EC01000001A\t"uno\ndos"\nMAL\t"tres\ncuatro"\n')
     rc, out = _correr(tmp_path, capsys)
     assert rc == 1 and f"primeras filas: [{linea}]" in out
+
+
+# --- A34: excepciones exactas de defectos de origen ----------------------------------------------------------------
+
+D_EXC = "26001EC01000001A"
+FILA_ROTA = (f'"{D_EXC}"|"05/11/26"|"06/11/26"|"06/11/26"|"30715228277"|"PRES"|"FCA"|"DOL"|""|""|1u.00|0.00|0.00|"4"|1'
+             '|1.000')
+
+
+def _defecto_zr1(tmp_path, monkeypatch, vigente=None):
+    """zR1 con un FOB corrupto en la fila 1. vigente: respuesta simulada de la versión vigente del despacho."""
+    archivos = _crudos(tmp_path, [(D_EXC, "0001", "1.00", "1.00")], [(D_EXC, "0001", "0001", "1.00")])
+    zr1 = tmp_path / archivos["zR1"][1]
+    zr1.write_text(FILA_ROTA + "\r\n", encoding="latin-1")
+    archivos["zR1"] = (hashlib.sha256(zr1.read_bytes()).hexdigest(), archivos["zR1"][1])
+    _base(monkeypatch, archivos=archivos, despachos=[D_EXC], items=[(D_EXC, "0001", "2026-11-05", "1.00")],
+          subitems=[(D_EXC, "0001", "0001", "1.00")])
+    original = c.psql
+
+    def psql(sql):
+        if "d.fob_monto" in sql and vigente is not None:
+            return vigente
+        filas = original(sql)
+        if "GROUP BY 1) d" in sql:
+            filas = [[*f[:3], "0", *f[4:]] for f in filas]     # como en la base real: el FOB ilegible queda NULL
+        return filas
+    monkeypatch.setattr(c, "psql", psql)
+    return archivos["zR1"][0]
+
+
+def _excepcion(tmp_path, sha, **cambios):
+    e = {"id": "EXC-PRUEBA", "periodo": MES, "tipo": "zR1", "fuente": "mes", "sha256": sha, "linea": 1,
+         "campo": "campo 11", "motivo": "formato inválido '1u.00'", "crudo": FILA_ROTA,
+         "justificacion": "prueba", "aprobado": "2026-12-18"}
+    e.update(cambios)
+    ruta = tmp_path / "excepciones.json"
+    ruta.write_text(json.dumps([{k: v for k, v in e.items() if v is not None}]), encoding="utf-8")
+    return ruta
+
+
+def test_defecto_de_origen_sin_excepcion_es_diferencia(tmp_path, monkeypatch, capsys):
+    _defecto_zr1(tmp_path, monkeypatch)
+    vacia = tmp_path / "vacia.json"
+    vacia.write_text("[]")
+    rc, out = _correr(tmp_path, capsys, "--excepciones", str(vacia))
+    assert rc == 1 and "formato inválido '1u.00'" in out
+
+
+def test_excepcion_exacta_pasa_a_aviso(tmp_path, monkeypatch, capsys):
+    sha = _defecto_zr1(tmp_path, monkeypatch)
+    rc, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion(tmp_path, sha)), "--estricto")
+    assert rc == 0, out
+    assert "defecto de origen exceptuado EXC-PRUEBA" in out and "sin uso" not in out
+
+
+@pytest.mark.parametrize("cambio", [{"linea": 2}, {"crudo": FILA_ROTA + " "}, {"sha256": "a" * 64},
+                                    {"motivo": "otro"}, {"campo": "campo 10"}, {"periodo": "202610"},
+                                    {"fuente": "infoar"}])
+def test_excepcion_que_no_coincide_en_todo_no_aplica(tmp_path, monkeypatch, capsys, cambio):
+    sha = _defecto_zr1(tmp_path, monkeypatch)
+    rc, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion(tmp_path, sha, **cambio)))
+    assert rc == 1 and "exceptuado" not in out
+
+
+CORRECCION = {"corregido_en": "202612", "despacho_id": D_EXC, "fecha_oficializacion": "2026-11-05"}
+
+
+@pytest.mark.parametrize("vigente,rc", [([["202612", "2026-11-05", "1.00"]], 0),   # la corrección es la vigente
+                                        ([["202611", "2026-11-05", "1.00"]], 1),   # vigente es el archivo roto
+                                        ([["202612", "2026-11-05", ""]], 1),       # la corrección no tiene FOB
+                                        ([], 1)])                                  # sin versión vigente
+def test_excepcion_con_correccion_verifica_la_version_vigente(tmp_path, monkeypatch, capsys, vigente, rc):
+    sha = _defecto_zr1(tmp_path, monkeypatch, vigente=vigente)
+    codigo, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion(tmp_path, sha, **CORRECCION)))
+    assert codigo == rc, out
+    if rc:
+        assert "la versión vigente no es la corrección declarada" in out
+
+
+def test_excepcion_sin_uso_es_aviso(tmp_path, monkeypatch, capsys):
+    _base_lista(tmp_path, monkeypatch, "26001EC01000001A\n")
+    rc, out = _correr(tmp_path, capsys, "--excepciones", str(_excepcion(tmp_path, "b" * 64)))
+    assert rc == 0 and "excepción de origen sin uso" in out and "EXC-PRUEBA" in out
+
+
+@pytest.mark.parametrize("cambio", [{"justificacion": None}, {"extra": 1}, {"sha256": "ABC"}, {"linea": "1"},
+                                    {"justificacion": "  "}, {"corregido_en": "202612"},
+                                    {**CORRECCION, "corregido_en": "202611"},
+                                    {**CORRECCION, "despacho_id": "26001EC01000002B"}])
+def test_archivo_de_excepciones_invalido_es_error(tmp_path, monkeypatch, capsys, cambio):
+    sha = _defecto_zr1(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit) as e:
+        _correr(tmp_path, capsys, "--excepciones", str(_excepcion(tmp_path, sha, **cambio)))
+    assert e.value.code == 2 and "excepciones de origen" in capsys.readouterr().err
+
+
+def test_ids_repetidos_son_error(tmp_path):
+    ruta = _excepcion(tmp_path, "c" * 64)
+    ruta.write_text(json.dumps(json.loads(ruta.read_text()) * 2))
+    with pytest.raises(ValueError, match="id repetido"):
+        c.cargar_excepciones(ruta)
+
+
+def test_excepciones_del_repositorio_son_validas():
+    ids = [e["id"] for e in c.cargar_excepciones(c.EXCEPCIONES_DEFECTO)]
+    assert ids == ["EXC-202402-INFOAR-CABECERA-10331", "EXC-202505-ZR1-70330"]

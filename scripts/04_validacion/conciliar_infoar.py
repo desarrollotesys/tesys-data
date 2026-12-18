@@ -156,7 +156,7 @@ def comparar(tipo, esperado, reales, zr):
     return errores, ejemplos
 
 
-def conciliar(raiz, mes, cargas, lect, psql, anotar):
+def conciliar(raiz, mes, cargas, lect, psql, anotar, exceptuar=None):
     if mes not in {"202401", "202402"}:
         raise ValueError("período fuera del contrato histórico")
     datos, carpeta, candidatas = originales(raiz, mes, cargas)
@@ -210,11 +210,24 @@ def conciliar(raiz, mes, cargas, lect, psql, anotar):
         "AND c.archivo LIKE '%.infoar' AND r.nivel='rechazo') TO STDOUT WITH (FORMAT csv);"))
     anotar(mes, "INFOAR rechazos por línea y causa",
            sum((registrados-rechazos).values()) + sum((rechazos-registrados).values()), 0)
-    for tipo in ("zR1", "zR8"):
-        lineas = [k[1] for k in rechazos if k[0] == tipo]
-        if lineas:
-            anotar(mes, f"INFOAR {tipo} rechazos de origen", len(lineas), 0,
-                   f"primeras líneas {lineas[:3]}", estado="DIFERENCIA" if tipo == "zR1" else "AVISO")
+    lineas_zr8 = [k[1] for k in rechazos if k[0] == "zR8"]
+    if lineas_zr8:
+        anotar(mes, "INFOAR zR8 rechazos de origen", len(lineas_zr8), 0, f"primeras líneas {lineas_zr8[:3]}",
+               estado="AVISO")
+    # A34: un rechazo de cabecera bloquea salvo que coincida exactamente con una excepción de origen aprobada.
+    pendientes = []
+    for _, linea, campo, motivo, crudo in (k for k in rechazos if k[0] == "zR1"):
+        exc_id, nota = exceptuar(mes, "zR1", "infoar", huella(datos), int(linea), campo, motivo, crudo) \
+            if exceptuar else (None, "")
+        if exc_id:
+            anotar(mes, "INFOAR zR1 rechazo de origen exceptuado", detalle=f"línea {linea}: {motivo}; {exc_id}",
+                   estado="AVISO")
+        else:
+            pendientes.append((linea, nota))
+    if pendientes:
+        anotar(mes, "INFOAR zR1 rechazos de origen", len(pendientes), 0,
+               f"primeras líneas {[n for n, _ in pendientes[:3]]} " + " ".join(x for _, x in pendientes if x),
+               estado="DIFERENCIA")
     total = sum(v[7] for v in tablas["zR5"].values())
     anotar(mes, "INFOAR resumen de origen", detalle=f"cabeceras {len(tablas['zR1'])}, ítems {len(tablas['zR5'])}, "
            f"subítems {len(tablas['zR9'])}, ventajas {len(tablas['zR8'])}, FOB ítems USD {total}", estado="AVISO")

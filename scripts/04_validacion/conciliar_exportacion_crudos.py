@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -41,6 +42,75 @@ from decimal import Decimal
 from pathlib import Path
 
 RAIZ_DEFECTO = Path.home() / "Code" / "Tesys" / "tesys-data" / "data" / "mensuales"
+EXCEPCIONES_DEFECTO = Path(__file__).with_name("excepciones_origen.json")
+CAMPOS_EXCEPCION = {"id", "periodo", "tipo", "fuente", "sha256", "linea", "campo", "motivo", "crudo",
+                    "justificacion", "aprobado"}
+CAMPOS_CORRECCION = {"corregido_en", "despacho_id", "fecha_oficializacion"}
+
+
+def cargar_excepciones(ruta: Path) -> list[dict]:
+    """A34: defectos de origen aprobados uno por uno. Cada excepción vale solo para un registro exacto: período, tipo,
+    fuente, SHA256 del archivo (o la huella combinada INFOAR), línea, campo, motivo y texto crudo completo. Si además
+    declara `corregido_en`, la versión vigente del despacho tiene que venir de ese archivo posterior con FOB."""
+    lista = json.loads(ruta.read_text(encoding="utf-8"))
+    if not isinstance(lista, list):
+        raise ValueError(f"{ruta.name}: se espera una lista")
+    ids = set()
+    for e in lista:
+        if not isinstance(e, dict):
+            raise ValueError(f"{ruta.name}: excepción que no es un objeto")
+        faltan, sobran = CAMPOS_EXCEPCION - e.keys(), e.keys() - CAMPOS_EXCEPCION - CAMPOS_CORRECCION
+        correccion = CAMPOS_CORRECCION & e.keys()
+        if faltan or sobran or correccion not in (set(), CAMPOS_CORRECCION):
+            raise ValueError(f"{ruta.name} {e.get('id')}: campos faltantes {sorted(faltan)}, sobrantes {sorted(sobran)} "
+                             f"o corrección incompleta {sorted(correccion)}")
+        if e["id"] in ids:
+            raise ValueError(f"{ruta.name}: id repetido {e['id']}")
+        ids.add(e["id"])
+        if not (re.fullmatch(r"20[0-9]{2}(0[1-9]|1[0-2])", e["periodo"]) and e["tipo"] in ("zR1", "zR5", "zR8", "zR9")
+                and e["fuente"] in ("mes", "infoar") and re.fullmatch(r"[0-9a-f]{64}", e["sha256"])
+                and isinstance(e["linea"], int) and e["linea"] > 0 and e["crudo"] and e["justificacion"].strip()):
+            raise ValueError(f"{ruta.name} {e['id']}: valores inválidos")
+        if correccion and not (re.fullmatch(r"[0-9A-Z]{16}", e["despacho_id"]) and e["despacho_id"] in e["crudo"]
+                               and re.fullmatch(r"20[0-9]{2}(0[1-9]|1[0-2])", e["corregido_en"])
+                               and e["corregido_en"] > e["periodo"] and _fecha_iso(e["fecha_oficializacion"])):
+            raise ValueError(f"{ruta.name} {e['id']}: corrección inválida")
+    return lista
+
+
+class Excepciones:
+    def __init__(self, lista: list[dict], consultar):
+        self.lista, self.consultar, self.usadas = lista, consultar, set()
+
+    def buscar(self, periodo, tipo, fuente, sha, linea, campo, motivo, crudo):
+        """(id, "") si el registro coincide exactamente con una excepción vigente; (None, motivo) si no."""
+        clave = (periodo, tipo, fuente, sha, linea, campo, motivo, crudo)
+        for e in self.lista:
+            if clave != (e["periodo"], e["tipo"], e["fuente"], e["sha256"], e["linea"], e["campo"], e["motivo"],
+                         e["crudo"]):
+                continue
+            if "corregido_en" in e:
+                vigente = self.consultar(
+                    "COPY (SELECT v.mes_archivo, v.fecha_oficializacion, d.fob_monto FROM exportacion_version_vigente v "
+                    "LEFT JOIN exportacion_despachos d USING (despacho_id, fecha_oficializacion, mes_archivo) "
+                    f"WHERE v.despacho_id = '{e['despacho_id']}') TO STDOUT WITH (FORMAT csv);")
+                if [f[:2] for f in vigente] != [[e["corregido_en"], e["fecha_oficializacion"]]] or not vigente[0][2]:
+                    return None, f"{e['id']}: la versión vigente no es la corrección declarada ({vigente})"
+            self.usadas.add(e["id"])
+            return e["id"], ""
+        return None, ""
+
+
+def _lineas_fisicas(ruta: Path, numeros: set[int]) -> dict[int, str]:
+    """Texto crudo de las líneas pedidas (latin-1, sin fin de línea)."""
+    salida = {}
+    with ruta.open("rb") as f:
+        for n, linea in enumerate(f, start=1):
+            if n in numeros:
+                salida[n] = linea.decode("latin-1").rstrip("\r\n")
+                if len(salida) == len(numeros):
+                    break
+    return salida
 CONTENEDOR = "postgres_tesys"
 BASE = "comercio_exterior_argentina"
 CENTAVO = Decimal("0.01")
@@ -338,6 +408,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--raiz", type=Path, default=RAIZ_DEFECTO)
     ap.add_argument("--salida")
     ap.add_argument("--rapido", action="store_true", help="sin conciliación ítem por ítem")
+    ap.add_argument("--excepciones", type=Path, default=EXCEPCIONES_DEFECTO,
+                    help="defectos de origen aprobados (JSON); cada uno vale para un registro exacto")
     ap.add_argument("--estricto", action="store_true",
                     help="para publicar: si algo quedó NO_EVALUADO (p. ej. la parte INFOAR de un mes) sale con 3")
     args = ap.parse_args(argv)
@@ -350,6 +422,10 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"período inválido {valor!r}: se espera AAAAMM")
     if args.desde > args.hasta:
         ap.error("--desde es posterior a --hasta")
+    try:
+        excepciones = Excepciones(cargar_excepciones(args.excepciones), psql)
+    except (OSError, ValueError) as exc:
+        ap.error(f"excepciones de origen: {exc}")
 
     cargas = psql(f"""
         COPY (SELECT periodo, archivo, sha256, nombre_origen
@@ -424,10 +500,21 @@ def main(argv: list[str] | None = None) -> int:
                    "" if calculado == sha_reg else f"registrado {sha_reg} calculado {calculado}")
             # zR5 y zR9 se deduplican siempre (también en --rapido) para comparar la misma población que la base.
             lect[tipo] = leer(ruta, tipo, detalle=tipo in ("zR5", "zR9"))
-            for fila, campo, motivo in lect[tipo].problemas[:20]:
-                anotar(mes, f"{tipo} valor", detalle=f"{origen} fila {fila} {campo}: {motivo}", estado="DIFERENCIA")
-            if len(lect[tipo].problemas) > 20:
-                anotar(mes, f"{tipo} valor", detalle=f"… y {len(lect[tipo].problemas) - 20} problemas más",
+            problemas = lect[tipo].problemas
+            crudos = _lineas_fisicas(ruta, {fila for fila, *_ in problemas}) if problemas else {}
+            restantes = []
+            for fila, campo, motivo in problemas:
+                exc_id, nota = excepciones.buscar(mes, tipo, "mes", calculado, fila, campo, motivo, crudos.get(fila))
+                if exc_id:
+                    anotar(mes, f"{tipo} valor", detalle=f"{origen} fila {fila} {campo}: {motivo}; defecto de origen "
+                           f"exceptuado {exc_id}", estado="AVISO")
+                else:
+                    restantes.append((fila, campo, motivo, nota))
+            for fila, campo, motivo, nota in restantes[:20]:
+                anotar(mes, f"{tipo} valor", detalle=f"{origen} fila {fila} {campo}: {motivo}" + (f"; {nota}" if nota else ""),
+                       estado="DIFERENCIA")
+            if len(restantes) > 20:
+                anotar(mes, f"{tipo} valor", detalle=f"… y {len(restantes) - 20} problemas más",
                        estado="DIFERENCIA")
         if "zR1" in lect:
             meses = ", ".join(f"{k}:{v}" for k, v in sorted(lect["zR1"].meses_fecha.items()))
@@ -437,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
             import runpy
             conciliar = runpy.run_path(str(Path(__file__).with_name("conciliar_infoar.py")))["conciliar"]
             try:
-                conciliar(args.raiz, mes, cargas, lect, psql, anotar)
+                conciliar(args.raiz, mes, cargas, lect, psql, anotar, excepciones.buscar)
             except (ValueError, OSError) as exc:
                 anotar(mes, "INFOAR por clave", detalle=str(exc), estado="DIFERENCIA")
         elif "infoar" in otras:
@@ -518,6 +605,11 @@ def main(argv: list[str] | None = None) -> int:
     for c in sorted(candidatas - usados):
         anotar(_periodo_de_carpeta(c / "zR1.txt") or "?", "carpeta sin uso",
                detalle=f"{c} (ninguna carga promovida la usó)", estado="AVISO")
+
+    for e in excepciones.lista:
+        if args.desde <= e["periodo"] <= args.hasta and e["id"] not in excepciones.usadas:
+            anotar(e["periodo"], "excepción de origen sin uso", detalle=f"{e['id']} (el registro no apareció o no se "
+                   "evaluó en esta corrida)", estado="AVISO")
 
     diferencias = [x for x in informe if x[2] == "DIFERENCIA"]
     print(f"\n{'mes':7} {'estado':11} {'control':44} {'crudo':>20} {'base':>20}  detalle")

@@ -1,0 +1,31 @@
+[
+  {
+    "id": "EXC-202402-INFOAR-CABECERA-10331",
+    "periodo": "202402",
+    "tipo": "zR1",
+    "fuente": "infoar",
+    "sha256": "e70a705b65ac5a3e4a7bf81f3f700398cd0291d15c33de651a254ee67a957b4a",
+    "linea": 10331,
+    "campo": "",
+    "motivo": "campo obligatorio vacío: despacho_id",
+    "crudo": "\"||0000-00-00||20|253|0|27354054502.000000|VEN|0.000000|000|0.000000|0000-00-00|P|1.000000|0.000000|\\N|\\N|\\N|\\N|\\N|\\N||\\N||\\N|0.000000|0.000000|0.000000|0.000000",
+    "justificacion": "Registro roto del archivo AFIP: sin despacho ni fecha, columnas corridas (el CUIT de un despachante aparece en el campo FOB). Ningún ARTICULO ni VENTAJAS del mes queda sin cabecera, así que no tiene ítems ni FOB. No aparece en ningún otro archivo; identificarlo entre 6.081 candidatos sería inventarlo.",
+    "aprobado": "2026-12-18"
+  },
+  {
+    "id": "EXC-202505-ZR1-70330",
+    "periodo": "202505",
+    "tipo": "zR1",
+    "fuente": "mes",
+    "sha256": "bff62df5429f5733def0d6ccd8378e0a4e886862e071fcc45e5e933b405969f4",
+    "linea": 70330,
+    "campo": "campo 11",
+    "motivo": "formato inválido '2032949u.56'",
+    "crudo": "\"25037ER02000953G\"|\"05/05/25\"|\"30/04/25\"|\"30/04/25\"|\"30610866073\"|\"PRES\"|\"FOB\"|\"PES\"|\"\"|\"\"|2032949u.56|0.00|0.00|\"8\"|14340|14340.000",
+    "justificacion": "FOB corrupto en el archivo AFIP de mayo 2025 (una 'u' en lugar de un '5'). El archivo de junio 2025 trae el mismo despacho, fecha y estado con FOB 20329495.56, y esa es la versión vigente.",
+    "aprobado": "2026-12-18",
+    "corregido_en": "202506",
+    "despacho_id": "25037ER02000953G",
+    "fecha_oficializacion": "2025-05-05"
+  }
+]

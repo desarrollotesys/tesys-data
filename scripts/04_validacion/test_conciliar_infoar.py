@@ -107,3 +107,43 @@ def test_conciliacion_completa(tmp_path, cambio):
     assert errores == {"ninguno": [], "rechazo": ["INFOAR rechazos por línea y causa"],
                        "compensacion": ["INFOAR zR5 claves y valores"],
                        "cabecera": ["INFOAR zR1 rechazos de origen"]}[cambio]
+
+
+@pytest.mark.parametrize("coincide", [True, False])
+def test_rechazo_de_cabecera_con_excepcion_exacta(tmp_path, coincide):
+    partes = datos()
+    partes["CABECERA"] += b"|" * 29 + b"\n"
+    cargas = preparar(tmp_path, partes)
+    tablas, rechazos = c.reconstruir(partes, "202402")
+
+    def db(sql):
+        if "carga_rechazo" in sql:
+            return list(rechazos)
+        if "carga_control" in sql:
+            return [[t + ".infoar", str(len(tablas[t])), "0"] for t in c.TABLAS]
+        for t, (tabla, _, _) in c.TABLAS.items():
+            if "FROM exportacion_" + tabla in sql:
+                return [[*k, *map(str, vals)] for k, vals in tablas[t].items()]
+        raise AssertionError(sql)
+
+    pedidos = []
+
+    def exceptuar(*clave):
+        pedidos.append(clave)
+        esperada = ("202402", "zR1", "infoar", c.huella(partes), 2, "", "campo obligatorio vacío: despacho_id", "|" * 29)
+        return ("EXC-X", "") if coincide and clave == esperada else (None, "")
+
+    errores, avisos = [], []
+
+    def anotar(mes, control, origen=None, base=None, detalle="", estado=None):
+        if estado == "DIFERENCIA" or (estado is None and origen != base):
+            errores.append(control)
+        elif estado == "AVISO":
+            avisos.append(control)
+
+    c.conciliar(tmp_path, "202402", cargas, {}, db, anotar, exceptuar)
+    assert len(pedidos) == 1
+    if coincide:
+        assert errores == [] and "INFOAR zR1 rechazo de origen exceptuado" in avisos
+    else:
+        assert errores == ["INFOAR zR1 rechazos de origen"]
