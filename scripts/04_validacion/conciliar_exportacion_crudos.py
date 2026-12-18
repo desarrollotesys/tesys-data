@@ -192,8 +192,11 @@ def psql(sql: str) -> list[list[str]]:
 
 @contextmanager
 def abrir_instantanea():
-    """M13: abre la transacción exportadora y deja su snapshot para todas las consultas de psql()."""
+    """M13: abre la transacción exportadora y deja su snapshot para todas las consultas de psql(). Una sola por
+    proceso: el id es global, así que no se admiten corridas anidadas o concurrentes en el mismo intérprete."""
     global _INSTANTANEA
+    if _INSTANTANEA is not None:
+        raise RuntimeError("ya hay una instantánea abierta en este proceso: no se anidan corridas")
     proc = subprocess.Popen(_comando_psql(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         proc.stdin.write("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSELECT pg_export_snapshot();\n")

@@ -702,3 +702,12 @@ def test_main_concilia_dentro_de_la_instantanea(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(c, "psql", psql)
     rc, _ = _correr(tmp_path, capsys)
     assert rc == 0 and dentro and set(dentro) == {"1-1-1"}
+
+
+def test_no_se_anidan_instantaneas(monkeypatch):
+    monkeypatch.setattr(c, "_INSTANTANEA", "1-1-1")
+    monkeypatch.setattr(c.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("abrió otra")))
+    with pytest.raises(RuntimeError, match="no se anidan"):
+        with ABRIR_INSTANTANEA():
+            pass
+    assert c._INSTANTANEA == "1-1-1"
