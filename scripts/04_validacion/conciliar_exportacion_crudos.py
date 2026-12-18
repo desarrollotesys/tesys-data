@@ -39,6 +39,7 @@ import json
 import re
 import subprocess
 import sys
+import threading
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -170,6 +171,7 @@ PATRON_IMPORTE = re.compile(r"[+-]?[0-9]+(?:[.,][0-9]+)?")
 CONSERVA_PRIMERA = True
 
 
+_GUARDA_INSTANTANEA = threading.Lock()
 _INSTANTANEA: str | None = None   # id del snapshot exportado mientras corre abrir_instantanea()
 PATRON_SNAPSHOT = re.compile(r"[0-9A-F]+-[0-9A-F]+-[0-9]+")
 
@@ -193,10 +195,19 @@ def psql(sql: str) -> list[list[str]]:
 @contextmanager
 def abrir_instantanea():
     """M13: abre la transacción exportadora y deja su snapshot para todas las consultas de psql(). Una sola por
-    proceso: el id es global, así que no se admiten corridas anidadas o concurrentes en el mismo intérprete."""
-    global _INSTANTANEA
-    if _INSTANTANEA is not None:
+    proceso: el id es global. A56: el candado se toma de forma atómica, así que tampoco entran dos hilos."""
+    if not _GUARDA_INSTANTANEA.acquire(blocking=False):
         raise RuntimeError("ya hay una instantánea abierta en este proceso: no se anidan corridas")
+    try:
+        with _abrir_instantanea_interna() as sid:
+            yield sid
+    finally:
+        _GUARDA_INSTANTANEA.release()
+
+
+@contextmanager
+def _abrir_instantanea_interna():
+    global _INSTANTANEA
     proc = subprocess.Popen(_comando_psql(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         proc.stdin.write("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\nSELECT pg_export_snapshot();\n")

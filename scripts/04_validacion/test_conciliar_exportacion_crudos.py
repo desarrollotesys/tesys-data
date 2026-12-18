@@ -705,9 +705,48 @@ def test_main_concilia_dentro_de_la_instantanea(tmp_path, monkeypatch, capsys):
 
 
 def test_no_se_anidan_instantaneas(monkeypatch):
-    monkeypatch.setattr(c, "_INSTANTANEA", "1-1-1")
-    monkeypatch.setattr(c.subprocess, "Popen", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("abrió otra")))
-    with pytest.raises(RuntimeError, match="no se anidan"):
-        with ABRIR_INSTANTANEA():
-            pass
-    assert c._INSTANTANEA == "1-1-1"
+    proc = _Proc("00000003-0000001B-1\n")
+    monkeypatch.setattr(c.subprocess, "Popen", lambda *a, **kw: proc)
+    with ABRIR_INSTANTANEA():
+        with pytest.raises(RuntimeError, match="no se anidan"):
+            with ABRIR_INSTANTANEA():
+                pass
+        assert c._INSTANTANEA == "00000003-0000001B-1"
+    assert c._INSTANTANEA is None
+
+
+def test_dos_hilos_no_abren_dos_instantaneas(monkeypatch):
+    """A56: el segundo hilo llega mientras el primero espera la respuesta de pg_export_snapshot."""
+    import threading
+
+    dentro, seguir, errores, abiertas = threading.Event(), threading.Event(), [], []
+
+    class _Lento(_Proc):
+        def __init__(self):
+            super().__init__("")
+            self.stdout = self
+
+        def readline(self):
+            dentro.set()
+            seguir.wait(5)
+            return "00000003-0000001B-1\n"
+
+    monkeypatch.setattr(c.subprocess, "Popen", lambda *a, **kw: _Lento())
+
+    def correr():
+        try:
+            with ABRIR_INSTANTANEA() as sid:
+                abiertas.append(sid)
+        except RuntimeError as exc:
+            errores.append(str(exc))
+
+    a = threading.Thread(target=correr)
+    a.start()
+    assert dentro.wait(5)
+    b = threading.Thread(target=correr)
+    b.start()
+    b.join(5)
+    seguir.set()
+    a.join(5)
+    assert len(abiertas) == 1 and len(errores) == 1 and "no se anidan" in errores[0]
+    assert c._INSTANTANEA is None
