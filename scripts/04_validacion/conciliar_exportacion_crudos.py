@@ -100,6 +100,10 @@ def cargar_excepciones(ruta: Path) -> list[dict]:
                                re.fullmatch(r"[0-9]+[.][0-9]{2}", e["fob_esperado"])
                                and re.fullmatch(r"[A-Z]{3}", e["divisa_esperada"])):
             raise ValueError(f"{ruta.name} {e['id']}: corrección inválida")
+        # A50: un subítem huérfano solo se exceptúa con evidencia posterior verificable (corrección y subítem esperado).
+        # Una dispensa sin evidencia tendría que ser otra clase de regla, explícita y revisada aparte.
+        if (e["tipo"], e["fuente"], e["campo"]) == ("zR9", "mes", "item") and not (correccion and CAMPO_SUBITEM in e):
+            raise ValueError(f"{ruta.name} {e['id']}: un huérfano zR9 requiere corrección y {CAMPO_SUBITEM}")
         clave = _clave_defecto(e)
         if clave in defectos:
             raise ValueError(f"{ruta.name} {e['id']}: defecto duplicado")

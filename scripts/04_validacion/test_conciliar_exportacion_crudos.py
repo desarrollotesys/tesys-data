@@ -603,3 +603,17 @@ def test_subitem_esperado_sin_correccion_es_error(tmp_path):
     ruta = _excepcion(tmp_path, "c" * 64, subitem_esperado=SUBITEM)
     with pytest.raises(ValueError):
         c.cargar_excepciones(ruta)
+
+
+@pytest.mark.parametrize("quitar", [("subitem_esperado",), ("subitem_esperado", *CORRECCION)])
+def test_huerfano_sin_evidencia_posterior_es_error_de_argumentos(tmp_path, monkeypatch, capsys, quitar):
+    """A50: sin subitem_esperado, o sin corrección, la regla de un huérfano zR9 no se carga (salida 2)."""
+    sha = _huerfano_zr9(tmp_path, monkeypatch, detalle=())
+    ruta = _excepcion_huerfana(tmp_path, sha)
+    e = json.loads(ruta.read_text())[0]
+    for k in quitar:
+        del e[k]
+    ruta.write_text(json.dumps([e]))
+    with pytest.raises(SystemExit) as exc:
+        _correr(tmp_path, capsys, "--excepciones", str(ruta), "--estricto")
+    assert exc.value.code == 2 and "requiere corrección y subitem_esperado" in capsys.readouterr().err
