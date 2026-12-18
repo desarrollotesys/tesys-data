@@ -21,8 +21,11 @@ Estados de cada control: OK, DIFERENCIA, AVISO (informativo), NO_APLICA, NO_EVAL
 Códigos de salida: 0 todo conciliado; 1 hay diferencias; 2 nada que conciliar (rango sin datos, o solo NO_APLICA);
 3 con --estricto, quedó algo NO_EVALUADO (p. ej. la parte INFOAR de un mes mixto).
 
+Con --estricto, --hasta es obligatorio (así se detecta también la falta del último mes esperado) y se exige carga
+promovida y cabeceras en cada mes desde --desde (202401 por defecto) hasta --hasta. Sin datos en todo el intervalo
+se devuelve 2.
 Solo lee. Uso:
-    python3 conciliar_exportacion_crudos.py [--desde 202401] [--hasta 202611] [--raiz DIR] [--salida informe.csv] [--rapido]
+    python3 conciliar_exportacion_crudos.py [--desde 202401] [--hasta 202611] [--raiz DIR] [--salida informe.csv] [--rapido] [--estricto]
 """
 from __future__ import annotations
 
@@ -264,7 +267,8 @@ def _cobertura_lista(mes: str, raiz: Path, anotar) -> None:
     # Tres variantes reales: encabezado "Declaracion…" (la mayoría), "Destinacion…" (ExpoMarzoAbril2024) y SIN
     # encabezado (ExpoAgosto2024: la primera fila ya es un despacho; descartarla perdía un despacho).
     primera = (filas[0][0].strip() if filas and filas[0] else "")
-    if re.fullmatch(r"[0-9]{5}[A-Z0-9]{4}[0-9]{6}[A-Z0-9]", primera.upper()):
+    patron = re.compile(r"[0-9]{5}[A-Z0-9]{4}[0-9]{6}[A-Z0-9]")
+    if patron.fullmatch(primera.upper()):
         datos = filas
     elif primera.lower().startswith(("declaraci", "destinaci")):
         datos = filas[1:]
@@ -272,7 +276,21 @@ def _cobertura_lista(mes: str, raiz: Path, anotar) -> None:
         anotar(mes, "lista Expo inválida", detalle=f"{listas[0].name}: primera fila inesperada {filas[0][:3] if filas else []}",
                estado="DIFERENCIA")
         return
-    ids = {r[0].strip().upper() for r in datos if r and r[0].strip()}
+    ids = set()
+    invalidas = []
+    for n, fila in enumerate(datos, start=1 if datos is filas else 2):
+        if not any(campo.strip() for campo in fila):
+            continue
+        codigo = fila[0].strip().upper()
+        if not patron.fullmatch(codigo):
+            invalidas.append(n)
+        else:
+            ids.add(codigo)
+    if invalidas:
+        anotar(mes, "identificador Expo inválido", len(invalidas), 0,
+               f"{listas[0].name}, primeras filas: {invalidas[:10]}")
+        if not ids:
+            return
     if not ids:
         anotar(mes, "lista Expo vacía", detalle=listas[0].name, estado="DIFERENCIA")
         return
@@ -298,16 +316,28 @@ def _cobertura_lista(mes: str, raiz: Path, anotar) -> None:
                " ".join(sin_explicar[:5]), estado="DIFERENCIA" if hay_meses_posteriores else "AVISO")
 
 
+def _meses(desde: str, hasta: str):
+    """Intervalo inclusivo de meses AAAAMM ya validados."""
+    anio, mes = int(desde[:4]), int(desde[4:])
+    while (periodo := f"{anio:04d}{mes:02d}") <= hasta:
+        yield periodo
+        anio, mes = (anio + 1, 1) if mes == 12 else (anio, mes + 1)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--desde", default="202401")
-    ap.add_argument("--hasta", default="209912")
+    ap.add_argument("--hasta", help="último período (obligatorio con --estricto; sin él, hasta 209912)")
     ap.add_argument("--raiz", type=Path, default=RAIZ_DEFECTO)
     ap.add_argument("--salida")
     ap.add_argument("--rapido", action="store_true", help="sin conciliación ítem por ítem")
     ap.add_argument("--estricto", action="store_true",
                     help="para publicar: si algo quedó NO_EVALUADO (p. ej. la parte INFOAR de un mes) sale con 3")
     args = ap.parse_args(argv)
+    if args.hasta is None:
+        if args.estricto:
+            ap.error("--estricto requiere --hasta: el último mes esperado se indica, no se deduce de lo cargado")
+        args.hasta = "209912"
     for valor in (args.desde, args.hasta):
         if not re.fullmatch(r"20[0-9]{2}(0[1-9]|1[0-2])", valor):
             ap.error(f"período inválido {valor!r}: se espera AAAAMM")
@@ -346,6 +376,12 @@ def main(argv: list[str] | None = None) -> int:
     for (periodo, tipo), lista in archivos.items():
         if len(lista) > 1:
             anotar(periodo, f"{tipo} cargas promovidas", len(lista), 1, "más de una carga promovida del mismo archivo")
+
+    if args.estricto:
+        for mes in _meses(args.desde, args.hasta):
+            if mes not in fuentes or mes not in base_tot:
+                anotar(mes, "mes obligatorio ausente", estado="DIFERENCIA",
+                       detalle=f"carga promovida={mes in fuentes}, cabeceras={mes in base_tot}")
 
     usados = set()
     for mes in sorted(set(fuentes) | set(base_tot)):
@@ -480,12 +516,12 @@ def main(argv: list[str] | None = None) -> int:
             w.writerows(informe)
     if diferencias:
         return 1
-    if not resumen.get("OK"):
-        print("nada conciliado: todos los controles fueron NO_APLICA, AVISO o NO_EVALUADO", file=sys.stderr)
-        return 2
     if args.estricto and resumen.get("NO_EVALUADO"):
         print(f"modo estricto: {resumen['NO_EVALUADO']} controles NO_EVALUADO", file=sys.stderr)
         return 3
+    if not resumen.get("OK"):
+        print("nada conciliado: todos los controles fueron NO_APLICA, AVISO o NO_EVALUADO", file=sys.stderr)
+        return 2
     return 0
 
 

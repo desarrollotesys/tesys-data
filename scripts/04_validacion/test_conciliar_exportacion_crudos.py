@@ -277,3 +277,90 @@ def test_fecha_iso():
     assert c._fecha_iso("05/11/26") == "2026-11-05"
     assert c._fecha_iso("2026-11-05") == "2026-11-05"
     assert c._fecha_iso("-") is None
+
+
+def test_meses_cruzan_anio():
+    assert list(c._meses("202611", "202701")) == ["202611", "202612", "202701"]
+
+
+def test_estricto_sin_hasta_es_error(tmp_path, monkeypatch, capsys):
+    """El último mes esperado se indica: deducirlo de lo cargado no detectaría la falta del último archivo."""
+    _base_lista(tmp_path, monkeypatch, "26001EC01000001A\n")
+    with pytest.raises(SystemExit) as e:
+        c.main(["--desde", MES, "--raiz", str(tmp_path), "--estricto"])
+    assert e.value.code == 2 and "--estricto requiere --hasta" in capsys.readouterr().err
+    assert c.main(["--desde", MES, "--raiz", str(tmp_path)]) == 0          # exploratorio: sin --hasta, como antes
+
+
+def test_estricto_detecta_el_ultimo_mes_ausente(tmp_path, monkeypatch, capsys):
+    _base_lista(tmp_path, monkeypatch, "26001EC01000001A\n")
+    assert c.main(["--desde", MES, "--hasta", MES, "--raiz", str(tmp_path), "--estricto"]) == 0
+    assert c.main(["--desde", MES, "--hasta", "202612", "--raiz", str(tmp_path), "--estricto"]) == 1
+    out = capsys.readouterr().out
+    assert "202612" in out and "mes obligatorio ausente" in out
+
+
+@pytest.mark.parametrize("fila", ["INVALIDO", "\t42", "26001EC01000001!"])
+def test_lista_invalida_tras_fila_valida(tmp_path, monkeypatch, capsys, fila):
+    _base_lista(tmp_path, monkeypatch, f"Declaracion\n26001EC01000001A\n{fila}\n")
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and "identificador Expo inválido" in out and "[3]" in out
+
+
+def test_solo_infoar_estricto(tmp_path, monkeypatch, capsys):
+    _base(monkeypatch, archivos={}, despachos=["D1"], items=[], subitems=[], infoar=True)
+    assert _correr(tmp_path, capsys, "--estricto")[0] == 3
+    assert _correr(tmp_path, capsys)[0] == 2
+
+
+def _meses_extra(monkeypatch, cargas=(), cabeceras=()):
+    """Agrega a la base simulada cargas promovidas y totales de cabeceras de otros meses."""
+    original = c.psql
+
+    def psql(sql):
+        filas = original(sql)
+        if "ingest.carga_control" in sql:
+            return filas + [list(x) for x in cargas]
+        if "GROUP BY 1) d" in sql:
+            return filas + [list(x) for x in cabeceras]
+        return filas
+    monkeypatch.setattr(c, "psql", psql)
+
+
+def _estricto(raiz, capsys, desde, hasta):
+    rc = c.main(["--desde", desde, "--hasta", hasta, "--raiz", str(raiz), "--estricto"])
+    return rc, capsys.readouterr().out
+
+
+CARGA_202609 = ("202609", "zR1", "infoar", "0" * 64, "INFOAR")
+
+
+def test_estricto_hueco_entre_dos_meses_presentes(tmp_path, monkeypatch, capsys):
+    _base_lista(tmp_path, monkeypatch, "26001EC01000001A\n")
+    _meses_extra(monkeypatch, [CARGA_202609], [("202609", "1", "1", "1", "0", "0")])
+    rc, out = _estricto(tmp_path, capsys, "202609", MES)
+    assert rc == 1 and "202610" in out and "carga promovida=False, cabeceras=False" in out
+    assert "202609  DIFERENCIA  mes obligatorio" not in out
+
+
+@pytest.mark.parametrize("cargas,cabeceras,detalle", [
+    ((), (("202610", "1", "1", "1", "0", "0"),), "carga promovida=False, cabeceras=True"),
+    ((("202610", "zR1", "infoar", "0" * 64, "INFOAR"),), (), "carga promovida=True, cabeceras=False"),
+])
+def test_estricto_mes_incompleto(tmp_path, monkeypatch, capsys, cargas, cabeceras, detalle):
+    _base_lista(tmp_path, monkeypatch, "26001EC01000001A\n")
+    _meses_extra(monkeypatch, cargas, cabeceras)
+    rc, out = _estricto(tmp_path, capsys, "202610", MES)
+    assert rc == 1 and detalle in out
+
+
+def test_estricto_diferencia_tiene_prioridad_sobre_no_evaluado(tmp_path, monkeypatch, capsys):
+    _base(monkeypatch, archivos={}, despachos=["D1"], items=[], subitems=[], infoar=True)
+    rc, out = _estricto(tmp_path, capsys, MES, "202612")
+    assert "NO_EVALUADO" in out and "mes obligatorio ausente" in out and rc == 1
+
+
+def test_lista_numera_filas_fisicas_con_linea_blanca(tmp_path, monkeypatch, capsys):
+    _base_lista(tmp_path, monkeypatch, "Declaracion\n26001EC01000001A\n\nMAL\n")
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and "identificador Expo inválido" in out and "[4]" in out
