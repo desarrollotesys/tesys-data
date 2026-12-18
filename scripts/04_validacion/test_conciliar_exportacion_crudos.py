@@ -62,12 +62,12 @@ def _crudos(raiz: Path, zr5: list[tuple], zr9: list[tuple]) -> dict:
             for t in ("zR1", "zR5", "zR9")}
 
 
-def _base(monkeypatch, *, archivos, despachos, items, subitems, sha=None, posteriores=()):
+def _base(monkeypatch, *, archivos, despachos, items, subitems, sha=None, posteriores=(), infoar=False):
     """items: [(despacho, item, fecha, fob)], subitems: [(despacho, item, subitem, fob[, cantidad])].
     posteriores: despachos que existen en un mes_archivo posterior."""
     def psql(sql):
         if "exportacion_version_vigente" in sql:
-            return [[d] for d in despachos]
+            return [[d, "2026-11-05"] for d in despachos]
         if "SELECT DISTINCT despacho_id FROM exportacion_despachos WHERE mes_archivo" in sql:
             return [[d] for d in despachos]
         if "AND mes_archivo >" in sql:
@@ -75,7 +75,8 @@ def _base(monkeypatch, *, archivos, despachos, items, subitems, sha=None, poster
         if "SELECT 1 FROM exportacion_despachos WHERE mes_archivo >" in sql:
             return [["1"]] if posteriores else []
         if "ingest.carga_control" in sql:
-            return [[MES, t, "mes", (sha or {}).get(t, h), o] for t, (h, o) in archivos.items()]
+            filas = [[MES, t, "mes", (sha or {}).get(t, h), o] for t, (h, o) in archivos.items()]
+            return filas + ([[MES, "zR1", "infoar", "0" * 64, "INFOAR"]] if infoar else [])
         if "GROUP BY 1) d" in sql:
             return [[MES, str(len(despachos)), str(len(despachos)), str(len(despachos)),
                      str(len(items)), str(sum(Decimal(f) for *_, f in items))]]
@@ -212,3 +213,67 @@ def test_lista_expo_sin_cabecera_es_diferencia_si_hay_meses_posteriores(tmp_path
           subitems=[("26001EC01000001A", "0001", "0001", "1.00")], posteriores=["OTRO"])
     rc, out = _correr(tmp_path, capsys)
     assert rc == 1 and "despachos de la lista Expo sin cabecera" in out and "26001EC01000009Z" in out
+
+
+def test_cantidad_se_compara_exacta(tmp_path, monkeypatch, capsys):
+    """A41: escala 3; 1.000 contra 1.001 es diferencia (antes la tolerancia era de un centavo)."""
+    archivos = _crudos(tmp_path, [("D1", "0001", "100.00", "100.00")], [("D1", "0001", "0001", "100.00", "1.000")])
+    _base(monkeypatch, archivos=archivos, despachos=["D1"], items=[("D1", "0001", "2026-11-05", "100.00")],
+          subitems=[("D1", "0001", "0001", "100.00", "1.001")])
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and "subítems con cantidad nulo o distinto" in out
+
+
+def test_estricto_no_aprueba_la_parte_infoar(tmp_path, monkeypatch, capsys):
+    """A42: mes mixto; los zR concilian, pero INFOAR queda NO_EVALUADO: 0 sin --estricto, 3 con --estricto."""
+    archivos = _crudos(tmp_path, [("D1", "0001", "100.00", "100.00")], [("D1", "0001", "0001", "100.00")])
+    _base(monkeypatch, archivos=archivos, despachos=["D1"], items=[("D1", "0001", "2026-11-05", "100.00")],
+          subitems=[("D1", "0001", "0001", "100.00")], infoar=True)
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 0 and "INFOAR por clave" in out and "NO_EVALUADO" in out
+    rc, _ = _correr(tmp_path, capsys, "--estricto")
+    assert rc == 3
+
+
+def _base_lista(tmp_path, monkeypatch, contenido):
+    archivos = _crudos(tmp_path, [("26001EC01000001A", "0001", "1.00", "1.00")],
+                       [("26001EC01000001A", "0001", "0001", "1.00")])
+    (tmp_path / "2026" / "11_noviembre" / "raw" / "ExpoNoviembre2026.txt").write_text(contenido, encoding="latin-1")
+    _base(monkeypatch, archivos=archivos, despachos=["26001EC01000001A"],
+          items=[("26001EC01000001A", "0001", "2026-11-05", "1.00")],
+          subitems=[("26001EC01000001A", "0001", "0001", "1.00")])
+
+
+def test_lista_expo_vacia_es_diferencia(tmp_path, monkeypatch, capsys):
+    _base_lista(tmp_path, monkeypatch, "Declaracion\tCuit Despachante\tCanal\tCUIT IMEX\tFecha de Cumplido\n")
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and "lista Expo vacía" in out
+
+
+def test_lista_expo_sin_encabezado_usa_la_primera_fila(tmp_path, monkeypatch, capsys):
+    """ExpoAgosto2024 viene sin encabezado: la primera fila es un despacho y tiene que contarse."""
+    _base_lista(tmp_path, monkeypatch, "26001EC01000001A\t1\tV\t2\t-\n")
+    informe = tmp_path / "informe.csv"
+    rc, out = _correr(tmp_path, capsys, "--salida", str(informe))
+    assert rc == 0, out
+    import csv
+    fila = next(r for r in csv.DictReader(informe.open()) if r["control"] == "despachos de la lista Expo en el zR1 del mes")
+    assert (fila["estado"], fila["crudo"], fila["base"]) == ("OK", "1", "1")
+
+
+def test_lista_expo_con_encabezado_destinacion(tmp_path, monkeypatch, capsys):
+    _base_lista(tmp_path, monkeypatch, "Destinacion\tDespachante\tCanal\n26001EC01000001A\t1\tV\n")
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 0, out
+
+
+def test_lista_expo_con_primera_fila_desconocida_es_invalida(tmp_path, monkeypatch, capsys):
+    _base_lista(tmp_path, monkeypatch, "basura\tx\n26001EC01000001A\t1\n")
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and "lista Expo inválida" in out
+
+
+def test_fecha_iso():
+    assert c._fecha_iso("05/11/26") == "2026-11-05"
+    assert c._fecha_iso("2026-11-05") == "2026-11-05"
+    assert c._fecha_iso("-") is None

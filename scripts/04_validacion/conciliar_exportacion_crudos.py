@@ -17,8 +17,9 @@ faltantes se informan con archivo, fila y campo (nunca se convierten en cero).
 Meses con otra fuente (INFOAR): se concilia el subconjunto zR (faltantes y FOB), pero no los sobrantes ni los
 totales, que se marcan NO_APLICA.
 
-Estados de cada control: OK, DIFERENCIA, AVISO (informativo), NO_APLICA.
-Códigos de salida: 0 todo conciliado; 1 hay diferencias; 2 nada que conciliar (rango sin datos, o solo NO_APLICA).
+Estados de cada control: OK, DIFERENCIA, AVISO (informativo), NO_APLICA, NO_EVALUADO.
+Códigos de salida: 0 todo conciliado; 1 hay diferencias; 2 nada que conciliar (rango sin datos, o solo NO_APLICA);
+3 con --estricto, quedó algo NO_EVALUADO (p. ej. la parte INFOAR de un mes mixto).
 
 Solo lee. Uso:
     python3 conciliar_exportacion_crudos.py [--desde 202401] [--hasta 202611] [--raiz DIR] [--salida informe.csv] [--rapido]
@@ -62,6 +63,7 @@ class Lectura:
     meses_fecha: Counter = field(default_factory=Counter)
     ocurrencias: dict = field(default_factory=lambda: defaultdict(list))   # clave -> [(fila, fob, divisa|cantidad)]
     divisas: dict = field(default_factory=dict)                            # zR1: despacho -> moneda del FOB
+    fechas: dict = field(default_factory=lambda: defaultdict(set))         # zR1: despacho -> fechas AAAA-MM-DD
     problemas: list = field(default_factory=list)                          # (fila, campo, motivo)
 
 
@@ -73,6 +75,16 @@ def _importe(texto: str) -> Decimal:
     if not PATRON_IMPORTE.fullmatch(valor):
         raise ValueError(f"formato inválido {texto!r}")
     return Decimal(valor.replace(",", "."))
+
+
+def _fecha_iso(fecha: str) -> str | None:
+    """dd/mm/aa, dd/mm/aaaa o aaaa-mm-dd -> aaaa-mm-dd (como fecha_oficializacion en la base)."""
+    if len(fecha) >= 8 and fecha[2] == "/":
+        anio = fecha[6:]
+        return f"{'20' + anio if len(anio) == 2 else anio}-{fecha[3:5]}-{fecha[0:2]}"
+    if len(fecha) >= 10 and fecha[4] == "-":
+        return fecha[:10]
+    return None
 
 
 def _mes(fecha: str) -> str:
@@ -112,6 +124,8 @@ def leer(ruta: Path, tipo: str, detalle: bool) -> Lectura:
             lec.meses_fecha[_mes(f[1]) if len(f) > 1 else "?"] += 1
             if len(f) > 7:
                 lec.divisas.setdefault(f[0], f[7])
+            if len(f) > 1 and _fecha_iso(f[1]):
+                lec.fechas[f[0]].add(_fecha_iso(f[1]))
         if len(f) <= col_fob:
             lec.problemas.append((n, f"campo {col_fob + 1}", f"faltan columnas ({len(f)})"))
             continue
@@ -155,7 +169,7 @@ def _periodo_de_carpeta(ruta: Path) -> str | None:
     return None
 
 
-def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar, divisas=None) -> None:
+def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar, divisas=None, fechas=None) -> None:
     """zR9 contra exportacion_subitems (clave despacho + ítem + subítem; FOB y cantidad; un NULL en la base es un
     error, no se salta), y aviso de ítems cuyos subítems no suman el FOB en divisa del ítem en el propio archivo de
     AFIP (diferencia de fuente, no de carga), agrupado por moneda y por si afecta a la versión vigente."""
@@ -175,7 +189,8 @@ def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar, divisas=None)
                 continue
             esperado = oc[0 if CONSERVA_PRIMERA else -1][pos + 1]
             actual = filas_base[k][0][pos]
-            if actual is None or abs(actual - esperado) >= CENTAVO:
+            # FOB: escala 2, tolerancia menor a un centavo. Cantidad: escala 3, igualdad exacta (A41).
+            if actual is None or (actual != esperado if pos == 1 else abs(actual - esperado) >= CENTAVO):
                 errores.append(k)
         anotar(mes, f"subítems con {nombre} nulo o distinto", len(errores), 0,
                " ".join("/".join(k) for k in errores[:5]))
@@ -202,17 +217,23 @@ def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar, divisas=None)
         if divisa is not None and abs(total - divisa) > Decimal("0.005") * n:
             no_suman.append((clave, divisa, total))
     if no_suman:
-        vigentes = {r[0] for r in psql(
-            "COPY (SELECT despacho_id FROM exportacion_version_vigente "
+        # Versión vigente por despacho y FECHA exacta: si el archivo trae el despacho con dos fechas, no se puede
+        # atribuir el ítem a una versión (los ítems del zR5 no traen la fecha de su cabecera) y se cuenta aparte.
+        vigentes = {(r[0], r[1]) for r in psql(
+            "COPY (SELECT despacho_id, fecha_oficializacion FROM exportacion_version_vigente "
             f"WHERE mes_archivo = '{mes}') TO STDOUT WITH (FORMAT csv);")}
-        por_moneda = defaultdict(lambda: [0, 0, Decimal(0)])   # moneda -> [ítems, de versiones vigentes, neto]
+        por_moneda = defaultdict(lambda: [0, 0, 0, Decimal(0)])   # moneda -> [ítems, vigentes, ambiguos, neto]
         for (d, i), dv, t in no_suman:
             g = por_moneda[(divisas or {}).get(d, "?")]
             g[0] += 1
-            g[1] += d in vigentes
-            g[2] += t - dv
-        resumen = "; ".join(f"{m}: {n} ítems ({v} en la versión vigente), neto {neto} {m}"
-                            for m, (n, v, neto) in sorted(por_moneda.items()))
+            fs = (fechas or {}).get(d, set())
+            if len(fs) == 1:
+                g[1] += (d, next(iter(fs))) in vigentes
+            else:
+                g[2] += 1
+            g[3] += t - dv
+        resumen = "; ".join(f"{m}: {n} ítems ({v} en la versión vigente" + (f", {a} sin fecha única" if a else "")
+                            + f"), neto {neto} {m}" for m, (n, v, a, neto) in sorted(por_moneda.items()))
         anotar(mes, "subítems que no suman el ítem (AFIP), por moneda", detalle=resumen, estado="AVISO")
         ejemplos = " ".join(f"{'/'.join(k)}:{dv}≠{t}" for k, dv, t in sorted(no_suman, key=lambda x: -abs(x[1] - x[2]))[:5])
         anotar(mes, "subítems que no suman el ítem (AFIP), ejemplos",
@@ -240,7 +261,21 @@ def _cobertura_lista(mes: str, raiz: Path, anotar) -> None:
         return
     with listas[0].open(encoding="latin-1", newline="") as f:
         filas = list(csv.reader(f, delimiter="\t"))
-    ids = {r[0].strip() for r in filas[1:] if r and r[0].strip()}
+    # Tres variantes reales: encabezado "Declaracion…" (la mayoría), "Destinacion…" (ExpoMarzoAbril2024) y SIN
+    # encabezado (ExpoAgosto2024: la primera fila ya es un despacho; descartarla perdía un despacho).
+    primera = (filas[0][0].strip() if filas and filas[0] else "")
+    if re.fullmatch(r"[0-9]{5}[A-Z0-9]{4}[0-9]{6}[A-Z0-9]", primera.upper()):
+        datos = filas
+    elif primera.lower().startswith(("declaraci", "destinaci")):
+        datos = filas[1:]
+    else:
+        anotar(mes, "lista Expo inválida", detalle=f"{listas[0].name}: primera fila inesperada {filas[0][:3] if filas else []}",
+               estado="DIFERENCIA")
+        return
+    ids = {r[0].strip().upper() for r in datos if r and r[0].strip()}
+    if not ids:
+        anotar(mes, "lista Expo vacía", detalle=listas[0].name, estado="DIFERENCIA")
+        return
     en_mes = {r[0] for r in psql("COPY (SELECT DISTINCT despacho_id FROM exportacion_despachos "
                                  f"WHERE mes_archivo = '{mes}') TO STDOUT WITH (FORMAT csv);")}
     pendientes = sorted(ids - en_mes)
@@ -270,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--raiz", type=Path, default=RAIZ_DEFECTO)
     ap.add_argument("--salida")
     ap.add_argument("--rapido", action="store_true", help="sin conciliación ítem por ítem")
+    ap.add_argument("--estricto", action="store_true",
+                    help="para publicar: si algo quedó NO_EVALUADO (p. ej. la parte INFOAR de un mes) sale con 3")
     args = ap.parse_args(argv)
     for valor in (args.desde, args.hasta):
         if not re.fullmatch(r"20[0-9]{2}(0[1-9]|1[0-2])", valor):
@@ -347,6 +384,10 @@ def main(argv: list[str] | None = None) -> int:
             meses = ", ".join(f"{k}:{v}" for k, v in sorted(lect["zR1"].meses_fecha.items()))
             print(f"{mes}  fechas en zR1 → {meses}")
 
+        if "infoar" in otras:
+            # A42: este script concilia contra los zR; la parte cargada desde INFOAR no se compara por clave.
+            anotar(mes, "INFOAR por clave", detalle="la porción INFOAR del mes no se concilia contra su fuente",
+                   estado="NO_EVALUADO")
         if b is None and lect:
             anotar(mes, "mes ausente en base", detalle="hay archivos cargados pero ninguna fila con ese mes_archivo",
                    estado="DIFERENCIA")
@@ -409,7 +450,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if "zR9" in lect and "zR5" in lect and not args.rapido:
             _conciliar_subitems(mes, lect["zR5"].ocurrencias, lect["zR9"].ocurrencias, bool(otras), anotar,
-                                divisas=lect["zR1"].divisas if "zR1" in lect else None)
+                                divisas=lect["zR1"].divisas if "zR1" in lect else None,
+                                fechas=lect["zR1"].fechas if "zR1" in lect else None)
         elif args.rapido and lect:
             anotar(mes, "ítems y subítems contra la base", detalle="modo rápido: sin comparación por clave",
                    estado="NO_EVALUADO")
@@ -439,8 +481,11 @@ def main(argv: list[str] | None = None) -> int:
     if diferencias:
         return 1
     if not resumen.get("OK"):
-        print("nada conciliado: todos los controles fueron NO_APLICA o AVISO", file=sys.stderr)
+        print("nada conciliado: todos los controles fueron NO_APLICA, AVISO o NO_EVALUADO", file=sys.stderr)
         return 2
+    if args.estricto and resumen.get("NO_EVALUADO"):
+        print(f"modo estricto: {resumen['NO_EVALUADO']} controles NO_EVALUADO", file=sys.stderr)
+        return 3
     return 0
 
 
