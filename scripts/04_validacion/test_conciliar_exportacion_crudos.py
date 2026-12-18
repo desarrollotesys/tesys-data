@@ -75,8 +75,8 @@ def _base(monkeypatch, *, archivos, despachos, items, subitems, sha=None, poster
         if "SELECT 1 FROM exportacion_despachos WHERE mes_archivo >" in sql:
             return [["1"]] if posteriores else []
         if "ingest.carga_control" in sql:
-            filas = [[MES, t, "mes", (sha or {}).get(t, h), o] for t, (h, o) in archivos.items()]
-            return filas + ([[MES, "zR1", "infoar", "0" * 64, "INFOAR"]] if infoar else [])
+            filas = [[MES, f"{t}.mes", (sha or {}).get(t, h), o] for t, (h, o) in archivos.items()]
+            return filas + ([[MES, "zR1.infoar", "0" * 64, "INFOAR"]] if infoar else [])
         if "GROUP BY 1) d" in sql:
             return [[MES, str(len(despachos)), str(len(despachos)), str(len(despachos)),
                      str(len(items)), str(sum(Decimal(f) for *_, f in items))]]
@@ -332,7 +332,7 @@ def _estricto(raiz, capsys, desde, hasta):
     return rc, capsys.readouterr().out
 
 
-CARGA_202609 = ("202609", "zR1", "infoar", "0" * 64, "INFOAR")
+CARGA_202609 = ("202609", "zR1.infoar", "0" * 64, "INFOAR")
 
 
 def test_estricto_hueco_entre_dos_meses_presentes(tmp_path, monkeypatch, capsys):
@@ -345,7 +345,7 @@ def test_estricto_hueco_entre_dos_meses_presentes(tmp_path, monkeypatch, capsys)
 
 @pytest.mark.parametrize("cargas,cabeceras,detalle", [
     ((), (("202610", "1", "1", "1", "0", "0"),), "carga promovida=False, cabeceras=True"),
-    ((("202610", "zR1", "infoar", "0" * 64, "INFOAR"),), (), "carga promovida=True, cabeceras=False"),
+    ((("202610", "zR1.infoar", "0" * 64, "INFOAR"),), (), "carga promovida=True, cabeceras=False"),
 ])
 def test_estricto_mes_incompleto(tmp_path, monkeypatch, capsys, cargas, cabeceras, detalle):
     _base_lista(tmp_path, monkeypatch, "26001EC01000001A\n")
@@ -364,3 +364,41 @@ def test_lista_numera_filas_fisicas_con_linea_blanca(tmp_path, monkeypatch, caps
     _base_lista(tmp_path, monkeypatch, "Declaracion\n26001EC01000001A\n\nMAL\n")
     rc, out = _correr(tmp_path, capsys)
     assert rc == 1 and "identificador Expo inválido" in out and "[4]" in out
+
+
+@pytest.mark.parametrize("archivo", ["zR1.INFOAR", "zR1.desconocida", "zR1.mes.extra", "zR1.", "zR2.mes", ""])
+def test_fuente_no_reconocida_con_lista_valida(tmp_path, monkeypatch, capsys, archivo):
+    _base_lista(tmp_path, monkeypatch, "Declaracion\n26001EC01000001A\n")
+    original = c.psql
+
+    def consultar(sql):
+        if "ingest.carga_control" in sql:
+            return [[MES, archivo, "0" * 64, "extra"]]
+        return original(sql)
+
+    monkeypatch.setattr(c, "psql", consultar)
+    rc, out = _correr(tmp_path, capsys, "--estricto")
+    assert rc == 1 and "archivo de carga no reconocido" in out
+
+
+def test_fuente_desconocida_junto_a_cargas_validas(tmp_path, monkeypatch, capsys):
+    _base_lista(tmp_path, monkeypatch, "Declaracion\n26001EC01000001A\n")
+    _meses_extra(monkeypatch, cargas=[(MES, "zR1.infoar.extra", "0" * 64, "extra")])
+    rc, out = _correr(tmp_path, capsys, "--estricto")
+    assert rc == 1 and "archivo de carga no reconocido" in out
+
+
+@pytest.mark.parametrize("titulo,esperado", [("DeclaracionesErroneas", 1), ("DestinacionX", 1),
+                                            ("DECLARACIÓN", 0), ("Destinación", 0)])
+def test_titulo_expo_exacto(tmp_path, monkeypatch, capsys, titulo, esperado):
+    _base_lista(tmp_path, monkeypatch, f"{titulo}\n26001EC01000001A\n")
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == esperado
+    assert ("lista Expo inválida" in out) == (esperado == 1)
+
+
+@pytest.mark.parametrize("cabecera,linea", [("Declaracion\n", 4), ("", 3)])
+def test_inicio_fisico_despues_de_campo_multilinea(tmp_path, monkeypatch, capsys, cabecera, linea):
+    _base_lista(tmp_path, monkeypatch, cabecera + '26001EC01000001A\t"uno\ndos"\nMAL\t"tres\ncuatro"\n')
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and f"primeras filas: [{linea}]" in out

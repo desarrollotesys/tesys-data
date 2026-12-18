@@ -14,8 +14,8 @@ Para cada carga promovida en ingest.carga_control (kind = exportacion) toma el a
      cuyos subítems no suman el FOB en divisa del ítem en el propio archivo de AFIP (diferencia de fuente).
 Los importes deben tener formato AFIP (dígitos con un separador decimal '.' o ','); vacíos, inválidos o columnas
 faltantes se informan con archivo, fila y campo (nunca se convierten en cero).
-Meses con otra fuente (INFOAR): se concilia el subconjunto zR (faltantes y FOB), pero no los sobrantes ni los
-totales, que se marcan NO_APLICA.
+INFOAR histórico 202401 y 202402: en modo completo, valida los tres originales, las cuatro tablas y los
+rechazos. La cabecera sin identificador de febrero se mantiene como DIFERENCIA. En rápido queda NO_EVALUADO.
 
 Estados de cada control: OK, DIFERENCIA, AVISO (informativo), NO_APLICA, NO_EVALUADO.
 Códigos de salida: 0 todo conciliado; 1 hay diferencias; 2 nada que conciliar (rango sin datos, o solo NO_APLICA);
@@ -263,22 +263,29 @@ def _cobertura_lista(mes: str, raiz: Path, anotar) -> None:
                estado="DIFERENCIA")
         return
     with listas[0].open(encoding="latin-1", newline="") as f:
-        filas = list(csv.reader(f, delimiter="\t"))
+        lector = csv.reader(f, delimiter="\t")
+        filas, inicios = [], []
+        # line_num indica la última línea consumida, incluso en campos multilínea.
+        inicio = 1
+        for fila in lector:
+            filas.append(fila)
+            inicios.append(inicio)
+            inicio = lector.line_num + 1
     # Tres variantes reales: encabezado "Declaracion…" (la mayoría), "Destinacion…" (ExpoMarzoAbril2024) y SIN
     # encabezado (ExpoAgosto2024: la primera fila ya es un despacho; descartarla perdía un despacho).
     primera = (filas[0][0].strip() if filas and filas[0] else "")
     patron = re.compile(r"[0-9]{5}[A-Z0-9]{4}[0-9]{6}[A-Z0-9]")
     if patron.fullmatch(primera.upper()):
-        datos = filas
-    elif primera.lower().startswith(("declaraci", "destinaci")):
-        datos = filas[1:]
+        desde = 0
+    elif primera.casefold() in {"declaracion", "declaración", "destinacion", "destinación"}:
+        desde = 1
     else:
         anotar(mes, "lista Expo inválida", detalle=f"{listas[0].name}: primera fila inesperada {filas[0][:3] if filas else []}",
                estado="DIFERENCIA")
         return
     ids = set()
     invalidas = []
-    for n, fila in enumerate(datos, start=1 if datos is filas else 2):
+    for n, fila in zip(inicios[desde:], filas[desde:], strict=True):
         if not any(campo.strip() for campo in fila):
             continue
         codigo = fila[0].strip().upper()
@@ -345,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--desde es posterior a --hasta")
 
     cargas = psql(f"""
-        COPY (SELECT periodo, split_part(archivo, '.', 1), split_part(archivo, '.', 2), sha256, nombre_origen
+        COPY (SELECT periodo, archivo, sha256, nombre_origen
               FROM ingest.carga_control
               WHERE kind = 'exportacion' AND estado = 'promoted' AND periodo BETWEEN '{args.desde}' AND '{args.hasta}'
               ORDER BY 1, 2) TO STDOUT WITH (FORMAT csv);""")
@@ -369,7 +376,13 @@ def main(argv: list[str] | None = None) -> int:
 
     fuentes: dict[str, set] = defaultdict(set)
     archivos: dict[tuple, list] = defaultdict(list)
-    for periodo, tipo, fuente, sha, origen in cargas:
+    for periodo, archivo, sha, origen in cargas:
+        # Verificar el nombre completo antes de considerar cubierta la fuente del mes.
+        nombre = re.fullmatch(r"(zR[1589])\.(mes|infoar)", archivo)
+        if not nombre:
+            anotar(periodo, "archivo de carga no reconocido", detalle=repr(archivo), estado="DIFERENCIA")
+            continue
+        tipo, fuente = nombre.groups()
         fuentes[periodo].add(fuente)
         if fuente == "mes" and tipo in ("zR1", "zR5", "zR9"):
             archivos[(periodo, tipo)].append((sha, origen))
@@ -420,9 +433,15 @@ def main(argv: list[str] | None = None) -> int:
             meses = ", ".join(f"{k}:{v}" for k, v in sorted(lect["zR1"].meses_fecha.items()))
             print(f"{mes}  fechas en zR1 → {meses}")
 
-        if "infoar" in otras:
-            # A42: este script concilia contra los zR; la parte cargada desde INFOAR no se compara por clave.
-            anotar(mes, "INFOAR por clave", detalle="la porción INFOAR del mes no se concilia contra su fuente",
+        if mes in {"202401", "202402"} and not args.rapido:
+            import runpy
+            conciliar = runpy.run_path(str(Path(__file__).with_name("conciliar_infoar.py")))["conciliar"]
+            try:
+                conciliar(args.raiz, mes, cargas, lect, psql, anotar)
+            except (ValueError, OSError) as exc:
+                anotar(mes, "INFOAR por clave", detalle=str(exc), estado="DIFERENCIA")
+        elif "infoar" in otras:
+            anotar(mes, "INFOAR por clave", detalle="modo rápido o período fuera del contrato histórico",
                    estado="NO_EVALUADO")
         if b is None and lect:
             anotar(mes, "mes ausente en base", detalle="hay archivos cargados pero ninguna fila con ese mes_archivo",
@@ -440,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
                 anotar(mes, "zR5 filas", filas_esp, int(b[3]), nota)
                 anotar(mes, "zR5 fob USD", fob_esp, Decimal(b[4]), nota)
         elif otras:
-            anotar(mes, "totales", detalle="fuente mixta: los totales incluyen la otra fuente", estado="NO_APLICA")
+            anotar(mes, "totales exclusivos zR", detalle="hay cargas de otra fuente", estado="NO_APLICA")
 
         if "zR5" in lect and not args.rapido:
             crudo = lect["zR5"].ocurrencias
