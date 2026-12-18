@@ -55,15 +55,25 @@ def _crudos(raiz: Path, zr5: list[tuple], zr9: list[tuple]) -> dict:
     (carpeta / "zR5.txt").write_text("".join(
         f'"{d}"|"{i}"|"05/11/26"|"x"|"1"|"1"|"1"|1|1|{f}|{dv}|"1"\n' for d, i, f, dv in zr5), encoding="latin-1")
     (carpeta / "zR9.txt").write_text("".join(
-        f'"{d}"|"{i}"|"{s}"|"AA(X)-"|1|{f}\n' for d, i, s, f in zr9), encoding="latin-1")
+        f'"{d}"|"{i}"|"{s}"|"AA(X)-"|{c}|{f}\n' for d, i, s, f, *resto in zr9 for c in [resto[0] if resto else "1"]),
+        encoding="latin-1")
     rel = Path("2026/11_noviembre/raw/exportacion") / f"{MES}Expo"
     return {t: (hashlib.sha256((carpeta / f"{t}.txt").read_bytes()).hexdigest(), str(rel / f"{t}.txt"))
             for t in ("zR1", "zR5", "zR9")}
 
 
-def _base(monkeypatch, *, archivos, despachos, items, subitems, sha=None):
-    """items: [(despacho, item, fecha, fob)], subitems: [(despacho, item, subitem, fob)]."""
+def _base(monkeypatch, *, archivos, despachos, items, subitems, sha=None, posteriores=()):
+    """items: [(despacho, item, fecha, fob)], subitems: [(despacho, item, subitem, fob[, cantidad])].
+    posteriores: despachos que existen en un mes_archivo posterior."""
     def psql(sql):
+        if "exportacion_version_vigente" in sql:
+            return [[d] for d in despachos]
+        if "SELECT DISTINCT despacho_id FROM exportacion_despachos WHERE mes_archivo" in sql:
+            return [[d] for d in despachos]
+        if "AND mes_archivo >" in sql:
+            return [[d] for d in posteriores if f"'{d}'" in sql]
+        if "SELECT 1 FROM exportacion_despachos WHERE mes_archivo >" in sql:
+            return [["1"]] if posteriores else []
         if "ingest.carga_control" in sql:
             return [[MES, t, "mes", (sha or {}).get(t, h), o] for t, (h, o) in archivos.items()]
         if "GROUP BY 1) d" in sql:
@@ -72,7 +82,7 @@ def _base(monkeypatch, *, archivos, despachos, items, subitems, sha=None):
         if "FROM exportacion_items WHERE mes_archivo" in sql:
             return [[d, i, fe, f] for d, i, fe, f in items]
         if "FROM exportacion_subitems" in sql:
-            return [[d, i, s, f, "1"] for d, i, s, f in subitems]
+            return [[d, i, s, f, resto[0] if resto else "1"] for d, i, s, f, *resto in subitems]
         raise AssertionError(sql)
     monkeypatch.setattr(c, "psql", psql)
 
@@ -119,7 +129,7 @@ def test_conciliacion_por_subitem(tmp_path, monkeypatch, capsys):
     rc, out = _correr(tmp_path, capsys)
     assert rc == 1
     assert "subítems faltantes en base" in out and "D1/0001/0002" in out
-    assert "subítems con FOB distinto" in out and "D1/0001/0001" in out
+    assert "subítems con FOB nulo o distinto" in out and "D1/0001/0001" in out
 
 
 def test_subitems_que_no_suman_el_item_son_aviso(tmp_path, monkeypatch, capsys):
@@ -148,3 +158,57 @@ def test_clave_ambigua_es_diferencia(tmp_path, monkeypatch, capsys):
 def test_rango_invalido(desde, hasta):
     with pytest.raises(SystemExit):
         c.main(["--desde", desde, "--hasta", hasta])
+
+
+def test_subitem_con_fob_nulo_en_base_es_diferencia(tmp_path, monkeypatch, capsys):
+    """A35: antes un FOB NULL en la base se salteaba y la clave contaba como conciliada."""
+    archivos = _crudos(tmp_path, [("D1", "0001", "100.00", "100.00")], [("D1", "0001", "0001", "100.00")])
+    _base(monkeypatch, archivos=archivos, despachos=["D1"], items=[("D1", "0001", "2026-11-05", "100.00")],
+          subitems=[("D1", "0001", "0001", "")])
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and "subítems con FOB nulo o distinto" in out
+
+
+def test_subitem_con_cantidad_distinta_es_diferencia(tmp_path, monkeypatch, capsys):
+    archivos = _crudos(tmp_path, [("D1", "0001", "100.00", "100.00")], [("D1", "0001", "0001", "100.00", "10")])
+    _base(monkeypatch, archivos=archivos, despachos=["D1"], items=[("D1", "0001", "2026-11-05", "100.00")],
+          subitems=[("D1", "0001", "0001", "100.00", "999")])
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and "subítems con cantidad nulo o distinto" in out and "D1/0001/0001" in out
+
+
+def test_modo_rapido_marca_lo_no_evaluado(tmp_path, monkeypatch, capsys):
+    archivos = _crudos(tmp_path, [("D1", "0001", "100.00", "100.00")], [("D1", "0001", "0001", "100.00")])
+    _base(monkeypatch, archivos=archivos, despachos=["D1"], items=[("D1", "0001", "2026-11-05", "100.00")],
+          subitems=[("D1", "0001", "0001", "100.00")])
+    rc, out = _correr(tmp_path, capsys, "--rapido")
+    assert rc == 0 and "NO_EVALUADO" in out
+
+
+def _lista(raiz: Path, ids):
+    ruta = raiz / "2026" / "11_noviembre" / "raw" / "ExpoNoviembre2026.txt"
+    ruta.write_text("Declaracion\tCuit Despachante\tCanal\tCUIT IMEX\tFecha de Cumplido\n"
+                    + "".join(f"{d}\t1\tV\t2\t-\n" for d in ids), encoding="latin-1")
+
+
+def test_lista_expo_reaparece_en_archivo_posterior_es_aviso(tmp_path, monkeypatch, capsys):
+    archivos = _crudos(tmp_path, [("26001EC01000001A", "0001", "1.00", "1.00")],
+                       [("26001EC01000001A", "0001", "0001", "1.00")])
+    _lista(tmp_path, ["26001EC01000001A", "26001EC01000002B"])
+    _base(monkeypatch, archivos=archivos, despachos=["26001EC01000001A"],
+          items=[("26001EC01000001A", "0001", "2026-11-05", "1.00")],
+          subitems=[("26001EC01000001A", "0001", "0001", "1.00")], posteriores=["26001EC01000002B"])
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 0, out
+    assert "despachos de la lista Expo en un archivo posterior" in out and "26001EC01000002B" in out
+
+
+def test_lista_expo_sin_cabecera_es_diferencia_si_hay_meses_posteriores(tmp_path, monkeypatch, capsys):
+    archivos = _crudos(tmp_path, [("26001EC01000001A", "0001", "1.00", "1.00")],
+                       [("26001EC01000001A", "0001", "0001", "1.00")])
+    _lista(tmp_path, ["26001EC01000001A", "26001EC01000009Z"])
+    _base(monkeypatch, archivos=archivos, despachos=["26001EC01000001A"],
+          items=[("26001EC01000001A", "0001", "2026-11-05", "1.00")],
+          subitems=[("26001EC01000001A", "0001", "0001", "1.00")], posteriores=["OTRO"])
+    rc, out = _correr(tmp_path, capsys)
+    assert rc == 1 and "despachos de la lista Expo sin cabecera" in out and "26001EC01000009Z" in out

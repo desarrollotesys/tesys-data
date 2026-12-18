@@ -60,7 +60,8 @@ class Lectura:
     ids: set = field(default_factory=set)
     fob: Decimal = Decimal(0)
     meses_fecha: Counter = field(default_factory=Counter)
-    ocurrencias: dict = field(default_factory=lambda: defaultdict(list))   # (despacho, item) -> [(fila, fob)]
+    ocurrencias: dict = field(default_factory=lambda: defaultdict(list))   # clave -> [(fila, fob, divisa|cantidad)]
+    divisas: dict = field(default_factory=dict)                            # zR1: despacho -> moneda del FOB
     problemas: list = field(default_factory=list)                          # (fila, campo, motivo)
 
 
@@ -109,6 +110,8 @@ def leer(ruta: Path, tipo: str, detalle: bool) -> Lectura:
         lec.ids.add(f[0])
         if tipo == "zR1":
             lec.meses_fecha[_mes(f[1]) if len(f) > 1 else "?"] += 1
+            if len(f) > 7:
+                lec.divisas.setdefault(f[0], f[7])
         if len(f) <= col_fob:
             lec.problemas.append((n, f"campo {col_fob + 1}", f"faltan columnas ({len(f)})"))
             continue
@@ -126,7 +129,12 @@ def leer(ruta: Path, tipo: str, detalle: bool) -> Lectura:
                 divisa = None
             lec.ocurrencias[(f[0], f[1])].append((n, fob, divisa))
         elif tipo == "zR9" and detalle:
-            lec.ocurrencias[(f[0], f[1], f[2])].append((n, fob))
+            try:
+                cantidad = _importe(f[4])
+            except ValueError as e:
+                lec.problemas.append((n, "campo 5", str(e)))
+                continue
+            lec.ocurrencias[(f[0], f[1], f[2])].append((n, fob, cantidad))
     return lec
 
 
@@ -147,22 +155,30 @@ def _periodo_de_carpeta(ruta: Path) -> str | None:
     return None
 
 
-def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar) -> None:
-    """zR9 contra exportacion_subitems (clave despacho + ítem + subítem; FOB y cantidad), y aviso de ítems cuyos
-    subítems no suman el FOB en divisa del ítem en el propio archivo de AFIP (diferencia de fuente, no de carga)."""
+def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar, divisas=None) -> None:
+    """zR9 contra exportacion_subitems (clave despacho + ítem + subítem; FOB y cantidad; un NULL en la base es un
+    error, no se salta), y aviso de ítems cuyos subítems no suman el FOB en divisa del ítem en el propio archivo de
+    AFIP (diferencia de fuente, no de carga), agrupado por moneda y por si afecta a la versión vigente."""
     filas_base: dict[tuple, list] = defaultdict(list)
     for despacho, item, sub, fob, cant in psql(
             "COPY (SELECT despacho_id, item_id, subitem_id, fob_dolar_subitem, cantidad_unidades_subitem "
             f"FROM exportacion_subitems WHERE mes_archivo = '{mes}') TO STDOUT WITH (FORMAT csv);"):
-        filas_base[(despacho, item, sub)].append(Decimal(fob) if fob else None)
+        filas_base[(despacho, item, sub)].append((Decimal(fob) if fob else None, Decimal(cant) if cant else None))
     ambiguas = {k for k, v in filas_base.items() if len(v) > 1}
     huerfanos = [k for k in subitems if (k[0], k[1]) not in items]   # sin ítem en zR5: el cargador los rechaza (FK)
     faltan = [k for k in subitems if k not in filas_base and (k[0], k[1]) in items]
-    distintos = [k for k, oc in subitems.items()
-                 if k in filas_base and k not in ambiguas and filas_base[k][0] is not None
-                 and abs(oc[0 if CONSERVA_PRIMERA else -1][1] - filas_base[k][0]) >= CENTAVO]
     anotar(mes, "subítems faltantes en base", len(faltan), 0, " ".join("/".join(k) for k in faltan[:5]))
-    anotar(mes, "subítems con FOB distinto", len(distintos), 0, " ".join("/".join(k) for k in distintos[:5]))
+    for pos, nombre in ((0, "FOB"), (1, "cantidad")):
+        errores = []
+        for k, oc in subitems.items():
+            if k not in filas_base or k in ambiguas:
+                continue
+            esperado = oc[0 if CONSERVA_PRIMERA else -1][pos + 1]
+            actual = filas_base[k][0][pos]
+            if actual is None or abs(actual - esperado) >= CENTAVO:
+                errores.append(k)
+        anotar(mes, f"subítems con {nombre} nulo o distinto", len(errores), 0,
+               " ".join("/".join(k) for k in errores[:5]))
     anotar(mes, "subítems sin conciliar (dos fechas en base)", len(ambiguas), 0)
     if huerfanos:
         anotar(mes, "subítems sin ítem en zR5", detalle=f"{len(huerfanos)} (rechazados por FK al cargar)", estado="AVISO")
@@ -186,10 +202,65 @@ def _conciliar_subitems(mes, items, subitems, mixto: bool, anotar) -> None:
         if divisa is not None and abs(total - divisa) > Decimal("0.005") * n:
             no_suman.append((clave, divisa, total))
     if no_suman:
+        vigentes = {r[0] for r in psql(
+            "COPY (SELECT despacho_id FROM exportacion_version_vigente "
+            f"WHERE mes_archivo = '{mes}') TO STDOUT WITH (FORMAT csv);")}
+        por_moneda = defaultdict(lambda: [0, 0, Decimal(0)])   # moneda -> [ítems, de versiones vigentes, neto]
+        for (d, i), dv, t in no_suman:
+            g = por_moneda[(divisas or {}).get(d, "?")]
+            g[0] += 1
+            g[1] += d in vigentes
+            g[2] += t - dv
+        resumen = "; ".join(f"{m}: {n} ítems ({v} en la versión vigente), neto {neto} {m}"
+                            for m, (n, v, neto) in sorted(por_moneda.items()))
+        anotar(mes, "subítems que no suman el ítem (AFIP), por moneda", detalle=resumen, estado="AVISO")
         ejemplos = " ".join(f"{'/'.join(k)}:{dv}≠{t}" for k, dv, t in sorted(no_suman, key=lambda x: -abs(x[1] - x[2]))[:5])
-        anotar(mes, "subítems que no suman el ítem (AFIP)",
-               detalle=f"{len(no_suman)} ítems, diferencia neta {sum(t - dv for _, dv, t in no_suman)}: {ejemplos}",
+        anotar(mes, "subítems que no suman el ítem (AFIP), ejemplos",
+               detalle=f"{len(no_suman)} ítems (importes en la moneda de cada despacho, no USD): {ejemplos}",
                estado="AVISO")
+
+
+def _cobertura_lista(mes: str, raiz: Path, anotar) -> None:
+    """Alerta de cobertura con la lista ExpoMesAAAA.txt que llega con los zR (despachos oficializados en el mes).
+
+    Verificado en 20 listas (2024-2026): todos sus despachos están en la base y el 99,6 % en el zR1 del mismo mes; la
+    lista excluye anulados y trae despachos cuya fecha cambió a otro mes. NO certifica ítems ni FOB (es una lista de
+    despachos) y no llega todos los meses. Un despacho de la lista que falta en el zR1 del mes pero aparece en un
+    archivo posterior es AVISO; si no aparece en ningún archivo cargado es DIFERENCIA cuando ya hay meses posteriores,
+    o AVISO pendiente si es el último mes cargado."""
+    carpeta_mes = next(iter(sorted((raiz / mes[:4]).glob(f"{mes[4:]}_*"))), None)
+    listas = sorted(carpeta_mes.glob("raw/**/Expo*.txt")) if carpeta_mes else []
+    if not listas:
+        anotar(mes, "lista Expo del mes", detalle="no llegó lista ExpoMesAAAA.txt", estado="NO_APLICA")
+        return
+    contenidos = {p.read_bytes() for p in listas}
+    if len(contenidos) > 1:
+        anotar(mes, "lista Expo del mes", detalle=f"{len(listas)} listas distintas: {', '.join(map(str, listas))}",
+               estado="DIFERENCIA")
+        return
+    with listas[0].open(encoding="latin-1", newline="") as f:
+        filas = list(csv.reader(f, delimiter="\t"))
+    ids = {r[0].strip() for r in filas[1:] if r and r[0].strip()}
+    en_mes = {r[0] for r in psql("COPY (SELECT DISTINCT despacho_id FROM exportacion_despachos "
+                                 f"WHERE mes_archivo = '{mes}') TO STDOUT WITH (FORMAT csv);")}
+    pendientes = sorted(ids - en_mes)
+    if not pendientes:
+        anotar(mes, "despachos de la lista Expo en el zR1 del mes", len(ids), len(ids), listas[0].name)
+        return
+    validos = [d for d in pendientes if re.fullmatch(r"[0-9A-Z]{16}", d)]
+    lista_sql = ",".join(f"'{d}'" for d in validos) or "''"
+    posteriores = {r[0] for r in psql(
+        f"COPY (SELECT DISTINCT despacho_id FROM exportacion_despachos WHERE despacho_id IN ({lista_sql}) "
+        f"AND mes_archivo > '{mes}') TO STDOUT WITH (FORMAT csv);")}
+    hay_meses_posteriores = bool(psql(
+        f"COPY (SELECT 1 FROM exportacion_despachos WHERE mes_archivo > '{mes}' LIMIT 1) TO STDOUT WITH (FORMAT csv);"))
+    sin_explicar = [d for d in pendientes if d not in posteriores]
+    if posteriores:
+        anotar(mes, "despachos de la lista Expo en un archivo posterior",
+               detalle=f"{len(posteriores)} de {len(ids)}: {' '.join(sorted(posteriores)[:5])}", estado="AVISO")
+    if sin_explicar:
+        anotar(mes, "despachos de la lista Expo sin cabecera", len(sin_explicar), 0,
+               " ".join(sin_explicar[:5]), estado="DIFERENCIA" if hay_meses_posteriores else "AVISO")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -337,7 +408,13 @@ def main(argv: list[str] | None = None) -> int:
                        estado="AVISO")
 
         if "zR9" in lect and "zR5" in lect and not args.rapido:
-            _conciliar_subitems(mes, lect["zR5"].ocurrencias, lect["zR9"].ocurrencias, bool(otras), anotar)
+            _conciliar_subitems(mes, lect["zR5"].ocurrencias, lect["zR9"].ocurrencias, bool(otras), anotar,
+                                divisas=lect["zR1"].divisas if "zR1" in lect else None)
+        elif args.rapido and lect:
+            anotar(mes, "ítems y subítems contra la base", detalle="modo rápido: sin comparación por clave",
+                   estado="NO_EVALUADO")
+        if b:
+            _cobertura_lista(mes, args.raiz, anotar)
 
     candidatas = {p.parent.resolve() for p in args.raiz.glob("*/*/raw/exportacion/**/zR1.txt")
                   if (per := _periodo_de_carpeta(p)) and args.desde <= per <= args.hasta}
